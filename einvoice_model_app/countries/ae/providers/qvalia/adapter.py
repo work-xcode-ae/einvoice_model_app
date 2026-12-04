@@ -55,6 +55,12 @@ class QvaliaAdapter(BaseAdapter):
     # fetch the XML/PDF synchronously on submit.
     AUTO_FETCH_DOCUMENTS_ON_SUBMIT = False
 
+    # Qvalia authenticates with the partner API key held in Qvalia Partner
+    # Settings, not with per-row credentials. The E-Invoice Settings row only
+    # needs the company's accountRegNo (Client ID), so don't require an API
+    # Key / Client Secret on it.
+    USES_SETTINGS_CREDENTIALS = False
+
     # ---------------------------------------------------------- wiring
     @property
     def client(self):

@@ -9,8 +9,15 @@ DEFAULT_TOKEN_TTL_SEC = 55 * 60
 
 
 class BaseAdapter:
-   
+
     AUTO_FETCH_DOCUMENTS_ON_SUBMIT = True
+
+    # True when a provider's credentials live on the E-Invoice Settings row
+    # itself (API Key / OAuth2 / certificate), so the row must carry them and
+    # validation requires them. A provider that authenticates centrally (e.g.
+    # Qvalia, whose partner key lives in Qvalia Partner Settings) sets this
+    # False: the row needs no per-row credentials.
+    USES_SETTINGS_CREDENTIALS = True
 
     def __init__(self, settings, profile=None):
         """settings: the active E-Invoice Settings doc for one
