@@ -77,10 +77,12 @@ doctype_js = {
     "E-Invoice Settings": "public/js/e_invoice_settings.js",
     "Qvalia Partner Settings": "public/js/qvalia_partner_settings.js",
     "Company": "public/js/company.js",
+    "E-Invoice Incoming Invoice": "public/js/incoming_invoice.js",
 }
 doctype_list_js = {
     "Sales Invoice": "public/js/bulk_submit.js",
     "Purchase Invoice": "public/js/bulk_submit_pur.js",
+    "E-Invoice Incoming Invoice": "public/js/incoming_invoice_list.js",
 }
 
 
