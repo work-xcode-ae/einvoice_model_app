@@ -317,14 +317,28 @@ class QvaliaAdapter(BaseAdapter):
         return _maybe_b64_decode(r.content)
 
     def get_document_pdf(self, doctype, doc):
-        """The Factur-X / ZUGFeRD PDF/A-3 (embeds the invoice XML)."""
-        return self._download(doc, "facturx")
+        """A rendered PDF of the document, when the profile defines a Qvalia PDF
+        format for it. Qvalia's PDF transforms (Factur-X / ZUGFeRD / XRechnung)
+        are CII / EN16931-based and don't apply to UAE PINT (UAE VAT ids have no
+        ISO country prefix, so the transform fails BR-CO-09); the AE profile
+        leaves download_pdf_format unset, so this reports it's unavailable rather
+        than returning a Qvalia validation error."""
+        fmt = getattr(self.profile, "download_pdf_format", None)
+        if not fmt:
+            self._not_supported(
+                _(
+                    "PDF download for {0} invoices — Qvalia's PDF formats "
+                    "(Factur-X/ZUGFeRD) are European CII-based and don't apply to this "
+                    "profile. Use the Peppol XML, or print the invoice from ERPNext."
+                ).format(getattr(self.profile, "country_code", ""))
+            )
+        return self._download(doc, fmt)
 
     def get_document_xml(self, doctype, doc):
-        """The signed UBL XML. Qvalia's exact XML format parameter is not yet
-        confirmed in sandbox; "ubl" is the expected value and is corrected once
-        a delivered document is available to test against."""
-        return self._download(doc, "ubl")
+        """The delivered Peppol UBL XML. Qvalia's download format for it is
+        ``peppol`` (profile-overridable via download_xml_format)."""
+        fmt = getattr(self.profile, "download_xml_format", None) or "peppol"
+        return self._download(doc, fmt)
 
     # ---------------------------------------------------------- webhook (phase 2b)
     # Qvalia's webhook is PARTNER-level, configured once on Qvalia Partner

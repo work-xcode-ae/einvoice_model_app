@@ -97,6 +97,14 @@ class AeProfile(PintProfile):
 	emit_gross_price = True  # IBT-148/149 price base quantity + gross price
 	emit_aed_line_amounts = True  # BTAE-08/10 line amount + VAT in AED
 
+	# Qvalia document-download formats (read by the adapter). "peppol" returns
+	# the delivered Peppol UBL XML. No PDF: Qvalia's PDF transforms
+	# (Factur-X/ZUGFeRD/XRechnung) are CII/EN16931-based and fail for UAE PINT
+	# (UAE VAT ids carry no ISO country prefix -> BR-CO-09), so the PDF is taken
+	# from ERPNext's own print format instead.
+	download_xml_format = "peppol"
+	download_pdf_format = None
+
 	def endpoint_id_from_tax_id(self, tax_id):
 		"""Scheme 0235 uses the 10-digit TIN: the first 10 digits of the 15-digit TRN."""
 		return tin_from_trn(tax_id)
