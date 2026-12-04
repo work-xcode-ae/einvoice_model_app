@@ -171,6 +171,13 @@ def _s(value, limit=140):
     return value[:limit]
 
 
+def _human_status(event):
+    """A concise, readable status for the log's Data column: the error reason
+    on a document_error, otherwise the nested status value."""
+    status_obj = event.get("status") if isinstance(event.get("status"), dict) else {}
+    return event.get("error") or status_obj.get("status") or _get(event, "status")
+
+
 def _log(event_type, event, applied, event_id):
     body = json.dumps({"event_id": event_id, "event": event}, default=str, indent=2)
     try:
@@ -180,7 +187,7 @@ def _log(event_type, event, applied, event_id):
                 "event_type": _s(event_type),
                 "document_id": _s(applied.get("document_id")),
                 "participant_id": _s(_get(event, "participantId", "peppolId", "tin")),
-                "status": _s(_get(event, "status")),
+                "status": _s(_human_status(event)),
                 "reporting_status": _s(applied.get("reporting_status")),
                 "invoice_number": _s(applied.get("invoice_number")),
                 "webhook_response": body,
