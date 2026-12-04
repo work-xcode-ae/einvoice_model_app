@@ -21,13 +21,7 @@ def get_not_submitted_sales_invoices(filters=None):
         "company": ["in", companies],
     }
 
-    value = 0
-    if companies:
-        value = frappe.get_list(
-            "Sales Invoice",
-            filters=route_filters,
-            fields=[{"COUNT": "*", "as": "count"}],
-        )[0].count
+    value = frappe.db.count("Sales Invoice", filters=route_filters) if companies else 0
 
     return {
         "value": value,
