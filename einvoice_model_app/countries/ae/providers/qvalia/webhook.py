@@ -161,23 +161,35 @@ def _apply_event(event_type, event):
     return result
 
 
+def _s(value, limit=140):
+    """Coerce any value to a short string for a Data field (an event may put a
+    dict/number where we expect text, which would otherwise break the insert)."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        value = json.dumps(value, default=str)
+    return value[:limit]
+
+
 def _log(event_type, event, applied, event_id):
+    body = json.dumps({"event_id": event_id, "event": event}, default=str, indent=2)
     try:
         frappe.get_doc(
             {
                 "doctype": WEBHOOK_LOG,
-                "event_type": event_type,
-                "document_id": applied.get("document_id"),
-                "participant_id": _get(event, "participantId", "peppolId", "tin"),
-                "status": _get(event, "status") or "",
-                "reporting_status": applied.get("reporting_status") or "",
-                "invoice_number": applied.get("invoice_number"),
-                "webhook_response": json.dumps({"event_id": event_id, "event": event}, default=str, indent=2),
+                "event_type": _s(event_type),
+                "document_id": _s(applied.get("document_id")),
+                "participant_id": _s(_get(event, "participantId", "peppolId", "tin")),
+                "status": _s(_get(event, "status")),
+                "reporting_status": _s(applied.get("reporting_status")),
+                "invoice_number": _s(applied.get("invoice_number")),
+                "webhook_response": body,
             }
         ).insert(ignore_permissions=True)
         frappe.db.commit()  # nosemgrep: frappe-manual-commit
     except Exception:
-        frappe.log_error(frappe.get_traceback(), "Qvalia Webhook Log Error")
+        # Never lose the event: keep the full body in the Error Log if the row insert fails.
+        frappe.log_error(f"{frappe.get_traceback()}\n\nEVENT:\n{body}", "Qvalia Webhook Log Error")
 
 
 # ---------------------------------------------------------------- the listener
