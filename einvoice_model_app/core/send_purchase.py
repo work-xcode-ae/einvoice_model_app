@@ -49,12 +49,33 @@ from typing import Optional, Union
 from frappe.model.document import Document
 import time
 
+def _is_received_incoming_invoice(doc):
+    """True when this Purchase Invoice was imported from a received (incoming)
+    document rather than created as a self-billed invoice to send out.
+
+    The import (core.incoming.create_purchase_invoice_from_fta) stamps the PI's
+    custom_document_id with the originating E-Invoice Incoming Invoice's
+    document_id. A genuine self-billed PI has no such match before it is sent
+    (its custom_document_id is only set afterwards, to the outgoing
+    integrationId, which never matches an incoming record)."""
+    doc_id = getattr(doc, "custom_document_id", None)
+    if not doc_id:
+        return False
+    return bool(
+        frappe.db.exists("E-Invoice Incoming Invoice", {"document_id": doc_id})
+    )
+
+
 def generate_and_send_einvoice(doc, method=None):
     """on_submit hook (hooks.py) and bulk send. Not callable from the browser."""
     if doc.doctype != "Purchase Invoice":
         return
     if not is_einvoice_enabled(doc.company):
         return  # e-invoicing is switched off for this company
+    if _is_received_incoming_invoice(doc):
+        # Received vendor invoice recorded as a PI — do not re-emit it as a
+        # self-billed document.
+        return
 
     try:
         settings = get_active_provider_settings(doc.company)
