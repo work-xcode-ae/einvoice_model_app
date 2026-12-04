@@ -15,6 +15,7 @@ Model:
     so one partner API key serves every company.
 """
 
+import re
 import uuid
 
 import frappe
@@ -28,6 +29,8 @@ from einvoice_model_app.countries.ae.providers.qvalia.client import QvaliaPartne
 # /partner/{partnerRegNo}/transaction/{accountRegNo}/
 INVOICES = "invoices/outgoing"
 CREDIT_NOTES = "creditnotes/outgoing"
+INVOICES_STATUS = "invoices/outgoing/status"
+CREDIT_NOTES_STATUS = "creditnotes/outgoing/status"
 
 # Qvalia document status -> einvoice_model_app reporting status. "processed"
 # means delivered and finalized (confirmed with Qvalia). The TDD reported to
@@ -48,6 +51,14 @@ def _json_or_text(response):
         return response.json()
     except Exception:
         return response.text
+
+
+def _xml_text(xml, tag):
+    """First <tag>...</tag> value from an XML string, or None."""
+    if not isinstance(xml, str):
+        return None
+    m = re.search(rf"<{tag}>\s*([^<]+?)\s*</{tag}>", xml)
+    return m.group(1).strip() if m else None
 
 
 class QvaliaAdapter(BaseAdapter):
@@ -163,19 +174,28 @@ class QvaliaAdapter(BaseAdapter):
         Qvalia returns the original integration id in metadata, so treat it as
         success and keep that id.
         """
-        body = response_data if isinstance(response_data, dict) else {}
-        data = body.get("data") if isinstance(body.get("data"), dict) else {}
-        metadata = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
-
-        integration_id = (
-            data.get("integrationId")
-            or body.get("integrationId")
-            or metadata.get("integrationId")
-        )
+        integration_id = None
+        status_text = ""
+        if isinstance(response_data, dict):
+            body = response_data
+            data = body.get("data") if isinstance(body.get("data"), dict) else {}
+            metadata = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
+            integration_id = (
+                data.get("integrationId")
+                or body.get("integrationId")
+                or metadata.get("integrationId")
+            )
+            status_text = (body.get("status") or "").lower()
+        elif isinstance(response_data, str):
+            # Qvalia's submit endpoint answers in XML, e.g.
+            # <success><integrationId>...</integrationId></success> or <error>...
+            integration_id = _xml_text(response_data, "integrationId")
+            if re.search(r"<\s*error\b", response_data, re.IGNORECASE):
+                status_text = "error"
 
         success = False
         if status_code in (200, 201, 204):
-            success = (body.get("status") or "").lower() != "error"
+            success = status_text != "error"
         elif status_code == 409 and integration_id:
             # Already submitted — idempotent, not an error.
             success = True
@@ -187,10 +207,65 @@ class QvaliaAdapter(BaseAdapter):
             "success": success,
         }
 
+    # ---------------------------------------------------------- status (phase 2a)
+    @staticmethod
+    def _status_suffix(doc):
+        """A sales credit note reads its status from creditnotes/outgoing/status;
+        a normal Sales Invoice from invoices/outgoing/status."""
+        return CREDIT_NOTES_STATUS if doc.get("is_return") else INVOICES_STATUS
+
+    def get_document_status(self, doctype, doc):
+        """Ask Qvalia for the current delivery status of a document we sent.
+
+        Looks it up by the integration id stored on the invoice
+        (``custom_document_id``), via
+        GET .../{invoices|creditnotes}/outgoing/status?integrationId=...&includeRead=true.
+        Returns {"http_status": <int>, "response": <body>} for the shared
+        "Get Document Status" flow; ``response`` may be a dict (JSON) or a
+        string (XML), both handled by get_status_from_document_status.
+        """
+        integration_id = (doc.get("custom_document_id") or "").strip()
+        if not integration_id:
+            frappe.throw(
+                _("This document has no Qvalia integration id yet — submit it to Qvalia first.")
+            )
+
+        path = self._transaction_path(self._status_suffix(doc))
+        params = {"integrationId": integration_id, "includeRead": "true"}
+        r = self.client.request("GET", path, params=params)
+        return {"http_status": r.status_code, "response": _json_or_text(r)}
+
+    def get_status_from_document_status(self, body):
+        """Map Qvalia's status payload to an einvoice_model_app reporting status.
+
+        JSON shape: data[].metadata.status.status (pending/delayed/warning/
+        processed/processed_with_warning/error/rejected). Qvalia may also
+        answer in XML (<status>processed</status>), so handle both; an
+        unknown or missing status returns None (still pending)."""
+        status_text = None
+        if isinstance(body, dict):
+            data = body.get("data")
+            if isinstance(data, list) and data:
+                first = data[0] if isinstance(data[0], dict) else {}
+                metadata = first.get("metadata") if isinstance(first.get("metadata"), dict) else {}
+                status_obj = metadata.get("status") if isinstance(metadata.get("status"), dict) else {}
+                status_text = status_obj.get("status") or first.get("status")
+            elif isinstance(data, dict):
+                metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+                status_obj = metadata.get("status") if isinstance(metadata.get("status"), dict) else {}
+                status_text = status_obj.get("status") or data.get("status")
+            else:
+                status_text = body.get("status")
+        elif isinstance(body, str):
+            status_text = _xml_text(body, "status")
+
+        if not status_text:
+            return None
+        return STATUS_MAP.get(status_text.strip().lower())
+
     # ---------------------------------------------------------- later phases
-    # get_document_status / get_status_from_document_status  -> phase 2 (status)
-    # register_webhook / get_webhook_listener_url / ...       -> phase 2 (webhooks)
-    # get_document_xml / get_document_pdf                     -> phase 2 (download)
+    # register_webhook / get_webhook_listener_url / ...       -> phase 2b (webhooks)
+    # get_document_xml / get_document_pdf                     -> phase 2b (download)
     # parse_incoming_invoice                                  -> phase 4 (incoming)
     # are inherited from BaseAdapter and raise a clear "not supported"
     # message until implemented.
