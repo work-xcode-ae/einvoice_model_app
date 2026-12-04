@@ -545,7 +545,24 @@ def build_ubl(doc, profile, supplier, customer, self_billing=False, note=None):
 	if doc.get("po_no"):
 		_add(root, "cbc", "BuyerReference", doc.po_no)
 
-	if is_credit and doc.get("return_against"):
+	# PINT-AE BTAE-03 (ibr-055-ae / ibr-158-ae): a credit note MUST carry a
+	# reason code, emitted as cac:DiscrepancyResponse/cbc:ResponseCode. In UBL
+	# order DiscrepancyResponse comes before BillingReference.
+	credit_reason_code = None
+	if is_credit:
+		credit_reason_code, credit_reason_text = profile.split_code(
+			doc.get("custom_credit_note_reason_code") or ""
+		)
+		if credit_reason_code:
+			dr = _add(root, "cac", "DiscrepancyResponse")
+			_add(dr, "cbc", "ResponseCode", credit_reason_code)
+			if credit_reason_text and credit_reason_text != credit_reason_code:
+				_add(dr, "cbc", "Description", credit_reason_text)
+
+	# ibr-055-ae: the preceding invoice reference (BillingReference) MUST be
+	# present when the reason code is other than "VD" (void), and MUST NOT be
+	# present when it is "VD".
+	if is_credit and doc.get("return_against") and credit_reason_code != "VD":
 		br = _add(root, "cac", "BillingReference")
 		idr = _add(br, "cac", "InvoiceDocumentReference")
 		_add(idr, "cbc", "ID", doc.return_against)
