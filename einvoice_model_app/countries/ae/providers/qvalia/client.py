@@ -112,13 +112,19 @@ class QvaliaPartnerClient:
         return self.request("GET", f"/partner/{self.partner_reg_no}/account/{account_reg_no}")
 
     # ---------------------------------------------------------- webhook (partner-level)
-    def configure_webhook(self, url, types, include_children=True):
+    def configure_webhook(self, url, types, include_child_accounts=None):
         """Register / replace the ONE partner webhook (full-set replace).
 
-        Qvalia's webhook is partner-level with includeChildAccounts, so every
-        child company is covered by this single subscription. ``types`` is the
-        full list of event types to receive each time."""
-        body = {"url": url, "types": list(types), "includeChildAccounts": bool(include_children)}
+        ``include_child_accounts`` is the COMPLETE list of child accountRegNos
+        to put on this subscription (max 500) — a list, not a boolean: an
+        account left out is unsubscribed, [] unsubscribes all. One signing
+        secret then verifies every child's deliveries. ``types`` is the full
+        list of event types to receive each time."""
+        body = {
+            "url": url,
+            "types": list(types),
+            "includeChildAccounts": list(include_child_accounts or []),
+        }
         return self.request(
             "PUT",
             f"/partner/{self.partner_reg_no}/webhook/configure",

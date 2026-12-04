@@ -49,6 +49,26 @@ WEBHOOK_LOG = "E-Invoice Webhook Log"
 
 
 # ---------------------------------------------------------------- listener URL
+def _child_account_reg_nos():
+    """The complete set of Qvalia child accountRegNos to subscribe: every
+    enabled E-Invoice Settings row's Client ID (= accountRegNo). This is the
+    list Qvalia's includeChildAccounts expects; re-run Configure Webhook after
+    onboarding a new company to add it."""
+    rows = frappe.get_all(
+        "E-Invoice Settings",
+        filters={"enabled": 1, "provider": "Qvalia", "client_id": ["is", "set"]},
+        pluck="client_id",
+    )
+    # dedupe, drop blanks, keep order stable
+    seen, out = set(), []
+    for acct in rows:
+        acct = (acct or "").strip()
+        if acct and acct not in seen:
+            seen.add(acct)
+            out.append(acct)
+    return out
+
+
 def listener_url():
     """The public URL Qvalia should POST events to. Must be reachable from the
     internet (the live site's domain), not a localhost bench."""
@@ -219,9 +239,18 @@ def configure_webhook():
     doc = frappe.get_single("Qvalia Partner Settings")
     doc.check_permission("write")
 
+    children = _child_account_reg_nos()
+    if not children:
+        frappe.throw(
+            _(
+                "No enabled Qvalia companies to subscribe. Enable at least one E-Invoice "
+                "Settings row (Provider = Qvalia, with its account reg. no in Client ID) first."
+            )
+        )
+
     url = listener_url()
     client = QvaliaPartnerClient(doc)
-    r = client.configure_webhook(url, DEFAULT_EVENT_TYPES, include_children=True)
+    r = client.configure_webhook(url, DEFAULT_EVENT_TYPES, include_child_accounts=children)
 
     ok = r.status_code in (200, 201, 204)
     try:
@@ -243,7 +272,9 @@ def configure_webhook():
         secret_note = ""
 
     if ok:
-        message = _("Webhook registered. Qvalia will POST events to {0}.{1}").format(url, secret_note)
+        message = _("Webhook registered for {0} account(s). Qvalia will POST events to {1}.{2}").format(
+            len(children), url, secret_note
+        )
     else:
         message = _("Qvalia rejected the webhook (HTTP {0}): {1}").format(r.status_code, str(body)[:300])
 
