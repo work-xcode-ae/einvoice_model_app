@@ -1,0 +1,27 @@
+[project]
+name = "einvoice_model_app"
+authors = [
+    { name = "Model Financial Consulting L.L.C", email = "support@modelfc.ae" },
+]
+description = "MODEL E-INVOICE — Qvalia-backed UAE e-invoicing provider for ERPNext (extends einvoice_erpgulf)"
+requires-python = ">=3.10"
+readme = "README.md"
+dynamic = ["version"]
+dependencies = [
+    # "frappe~=15.0.0"            # installed and managed by bench
+    # "einvoice_erpgulf"          # installed with: bench get-app einvoice_erpgulf
+]
+
+[build-system]
+requires = ["flit_core >=3.4,<4"]
+build-backend = "flit_core.buildapi"
+
+[tool.bench.frappe-dependencies]
+frappe = ">=15.0.0,<17.0.0"
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["F", "E", "W", "I"]
