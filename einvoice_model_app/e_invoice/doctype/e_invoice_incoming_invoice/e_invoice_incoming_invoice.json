@@ -8,6 +8,7 @@
  "field_order": [
   "title",
   "document_id",
+  "company",
   "incoming_invoice_file",
   "status",
   "submit_response"
@@ -17,6 +18,12 @@
    "fieldname": "document_id",
    "fieldtype": "Data",
    "label": "Document ID"
+  },
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Company",
+   "options": "Company"
   },
   {
    "fieldname": "incoming_invoice_file",

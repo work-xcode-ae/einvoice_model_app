@@ -31,10 +31,10 @@ def _company_for_account(account_reg_no):
     )
 
 
-def _store_incoming_record(integration_id, document, document_type="Invoice"):
+def _store_incoming_record(integration_id, document, document_type="Invoice", company=None):
     """Create an E-Invoice Incoming Invoice for a received document, storing the
-    document content as a JSON file. Idempotent on the integration id; returns
-    the record name if newly created, else None."""
+    document content as a JSON file and the receiving company. Idempotent on the
+    integration id; returns the record name if newly created, else None."""
     if not integration_id:
         return None
     if frappe.db.exists(INCOMING_DOCTYPE, {"document_id": integration_id}):
@@ -45,6 +45,7 @@ def _store_incoming_record(integration_id, document, document_type="Invoice"):
             "doctype": INCOMING_DOCTYPE,
             "title": integration_id,
             "document_id": integration_id,
+            "company": company,
             "status": "Not Submitted",
         }
     ).insert(ignore_permissions=True)
@@ -86,7 +87,9 @@ def fetch_incoming_from_qvalia(company=None, unread_only=False):
                 frappe.log_error(frappe.get_traceback(), f"Qvalia incoming fetch: {message_type}")
                 continue
             for it in items:
-                if _store_incoming_record(it.get("integration_id"), it.get("document"), it.get("document_type")):
+                if _store_incoming_record(
+                    it.get("integration_id"), it.get("document"), it.get("document_type"), company=comp
+                ):
                     created += 1
     return created
 
@@ -120,7 +123,7 @@ def capture_incoming_event(event):
                     break
         except Exception:
             frappe.log_error(frappe.get_traceback(), "Qvalia incoming: fetch by id")
-    return _store_incoming_record(integration_id, document, dtype)
+    return _store_incoming_record(integration_id, document, dtype, company=company)
 
 
 def sync_incoming_invoices():
@@ -245,9 +248,14 @@ def create_purchase_invoice_from_fta(docname: str):
         except (ValueError, TypeError):
             invoice_json = file_content
 
-        # 3. Let the provider's adapter read its own JSON format
+        # 3. Let the provider's adapter read its own JSON format. Use the
+        # company that received the document (stored on capture); fall back to
+        # the single enabled e-invoicing company, then the user's default.
+        enabled = _enabled_qvalia_companies()
         company = (
-            frappe.defaults.get_user_default("Company")
+            uae_doc.get("company")
+            or (enabled[0] if len(enabled) == 1 else None)
+            or frappe.defaults.get_user_default("Company")
             or frappe.db.get_single_value("Global Defaults", "default_company")
         )
         if not company:
