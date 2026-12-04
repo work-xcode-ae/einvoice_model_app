@@ -322,6 +322,7 @@ extensions (PINT-AE's BTAE fields, XRechnung's Leitweg-ID) are added by the
 country profile through ``extend_header`` / ``extend_line`` hooks.
 """
 
+import uuid
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
 
@@ -363,6 +364,10 @@ def party_from_company(company_name, profile, address_name=None, endpoint_id=Non
 		"name": company.company_name,
 		"registration_name": company.company_name,
 		"tax_id": tax_id,
+		# Seller legal registration identifier (IBT-030), required by PINT-AE
+		# ibr-150-ae when the endpoint scheme is 0235. Prefer the legal
+		# registration (trade licence) number; fall back to the TRN.
+		"legal_id": company.get("custom_legal_registration_number") or tax_id,
 		"endpoint_id": endpoint_id,
 		"endpoint_scheme": scheme,
 		"address": address,
@@ -383,6 +388,10 @@ def party_from_customer(customer_name, profile, address_name=None, endpoint_id=N
 		"name": party.get("customer_name") or party.get("supplier_name") or customer_name,
 		"registration_name": party.get("customer_name") or party.get("supplier_name") or customer_name,
 		"tax_id": tax_id,
+		# Buyer legal registration identifier (IBT-047), required by PINT-AE
+		# ibr-149-ae when the endpoint scheme is 0235. Use the party's legal
+		# registration number when present, else the TRN.
+		"legal_id": party.get("custom_legal_registration_number") or tax_id,
 		"endpoint_id": endpoint_id,
 		"endpoint_scheme": scheme,
 		"address": address,
@@ -494,7 +503,15 @@ def build_ubl(doc, profile, supplier, customer, self_billing=False, note=None):
 	process = profile.process_self_billing if self_billing else profile.process_billing
 	_add(root, "cbc", "CustomizationID", process["customization_id"])
 	_add(root, "cbc", "ProfileID", process["profile_id"])
+	# PINT-AE Invoice Transaction-type code (BTAE-02): an 8-char 0/1 flag string
+	# in ProfileExecutionID, right after ProfileID in UBL order.
+	if hasattr(profile, "transaction_type_flags"):
+		_add(root, "cbc", "ProfileExecutionID", profile.transaction_type_flags(doc))
 	_add(root, "cbc", "ID", doc.name)
+	# PINT-AE unique identifier (BTAE-07): a UUID, right after ID in UBL order.
+	# Stable per document so a resend carries the same identifier.
+	if getattr(profile, "requires_uuid", False):
+		_add(root, "cbc", "UUID", str(uuid.uuid5(uuid.NAMESPACE_URL, f"{doc.doctype}:{doc.name}")))
 	_add(root, "cbc", "IssueDate", str(doc.posting_date))
 	if not is_credit and doc.get("due_date"):
 		_add(root, "cbc", "DueDate", str(doc.due_date))
@@ -524,11 +541,14 @@ def build_ubl(doc, profile, supplier, customer, self_billing=False, note=None):
 	means_code = "30"
 	if doc.get("custom_payment_means_codes"):
 		means_code = profile.split_code(doc.custom_payment_means_codes)[0]
-	pm = _add(root, "cac", "PaymentMeans")
-	_add(pm, "cbc", "PaymentMeansCode", means_code)
-	# BR-61: a credit transfer needs the payee's account (IBAN)
-	if means_code in ("30", "58") and doc.doctype == "Sales Invoice":
-		iban = _company_iban(doc.company)
+	# BR-61 / ibr-192-ae: a credit transfer (30/58) MUST carry the payee account.
+	# Without one, omit PaymentMeans entirely rather than send an invalid
+	# credit-transfer block (a company bank account fills this in production).
+	is_credit_transfer = means_code in ("30", "58")
+	iban = _company_iban(doc.company) if (is_credit_transfer and doc.doctype == "Sales Invoice") else None
+	if iban or not is_credit_transfer:
+		pm = _add(root, "cac", "PaymentMeans")
+		_add(pm, "cbc", "PaymentMeansCode", means_code)
 		if iban:
 			acc = _add(pm, "cac", "PayeeFinancialAccount")
 			_add(acc, "cbc", "ID", iban)
@@ -606,8 +626,10 @@ def build_ubl(doc, profile, supplier, customer, self_billing=False, note=None):
 		_add(ln, "cbc", qty_tag, profile.qty(abs(float(item.qty or 0))), unitCode=profile.uom_to_unece(item.uom))
 		_add(ln, "cbc", "LineExtensionAmount", m(abs(net)), currencyID=currency)
 		it = _add(ln, "cac", "Item")
-		if item.get("description") and item.description != item.item_name:
-			_add(it, "cbc", "Description", frappe.utils.strip_html(item.description)[:1000])
+		# ibr-125-ae: Item description (IBT-154) MUST be present. Fall back to the
+		# item name when there is no separate description.
+		description = frappe.utils.strip_html(item.get("description") or "").strip() or (item.item_name or item.item_code)
+		_add(it, "cbc", "Description", description[:1000])
 		_add(it, "cbc", "Name", item.item_name or item.item_code)
 		if item.get("item_code"):
 			sid = _add(it, "cac", "SellersItemIdentification")
@@ -617,8 +639,26 @@ def build_ubl(doc, profile, supplier, customer, self_billing=False, note=None):
 		_add(ctc, "cbc", "Percent", profile.num(rate))
 		ts = _add(ctc, "cac", "TaxScheme")
 		_add(ts, "cbc", "ID", "VAT")
+		net_rate = abs(float(item.net_rate or item.rate or 0))
 		pr = _add(ln, "cac", "Price")
-		_add(pr, "cbc", "PriceAmount", m(abs(float(item.net_rate or item.rate or 0))), currencyID=currency)
+		_add(pr, "cbc", "PriceAmount", m(net_rate), currencyID=currency)
+		if getattr(profile, "emit_gross_price", False):
+			# ibr-126-ae: Price base quantity (IBT-149) and item gross price
+			# (IBT-148) MUST be present. With no line-level price discount the
+			# gross price equals the net price.
+			_add(pr, "cbc", "BaseQuantity", profile.qty(1), unitCode=profile.uom_to_unece(item.uom))
+			pac = _add(pr, "cac", "AllowanceCharge")
+			_add(pac, "cbc", "ChargeIndicator", "false")
+			_add(pac, "cbc", "Amount", m(0), currencyID=currency)
+			_add(pac, "cbc", "BaseAmount", m(net_rate), currencyID=currency)
+		if getattr(profile, "emit_aed_line_amounts", False):
+			# ibr-104-ae / ibr-194-ae: line amount in AED (BTAE-10) and VAT line
+			# amount in AED (BTAE-08). The document is already in AED, so these
+			# equal the line net amount and the line's VAT.
+			ipe = _add(ln, "cac", "ItemPriceExtension")
+			_add(ipe, "cbc", "Amount", m(abs(net)), currencyID=currency)
+			iptt = _add(ipe, "cac", "TaxTotal")
+			_add(iptt, "cbc", "TaxAmount", m(abs(net) * rate / 100.0), currencyID=currency)
 		profile.extend_line(ln, doc, item) if hasattr(profile, "extend_line") else None
 
 	ET.register_namespace("", NS[root_prefix])

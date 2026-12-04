@@ -92,6 +92,11 @@ class AeProfile(PintProfile):
 	legal_registration_types = LEGAL_REGISTRATION_TYPES
 	discrepancy_codes = DISCREPANCY_CODES
 
+	# PINT-AE builder switches (read by core/standards/ubl/builder.py):
+	requires_uuid = True  # BTAE-07 document UUID
+	emit_gross_price = True  # IBT-148/149 price base quantity + gross price
+	emit_aed_line_amounts = True  # BTAE-08/10 line amount + VAT in AED
+
 	def endpoint_id_from_tax_id(self, tax_id):
 		"""Scheme 0235 uses the 10-digit TIN: the first 10 digits of the 15-digit TRN."""
 		return tin_from_trn(tax_id)
