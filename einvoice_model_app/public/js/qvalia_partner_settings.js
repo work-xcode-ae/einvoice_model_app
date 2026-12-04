@@ -17,5 +17,23 @@ frappe.ui.form.on("Qvalia Partner Settings", {
                 },
             });
         });
+
+        frm.add_custom_button(__("Configure Webhook"), () => {
+            frappe.call({
+                method:
+                    "einvoice_model_app.countries.ae.providers.qvalia.webhook.configure_webhook",
+                freeze: true,
+                freeze_message: __("Registering webhook with Qvalia…"),
+                callback: (r) => {
+                    const res = r.message || {};
+                    frappe.msgprint({
+                        title: res.status === "success" ? __("Success") : __("Failed"),
+                        message: res.message || __("No response."),
+                        indicator: res.status === "success" ? "green" : "red",
+                    });
+                    frm.reload_doc();
+                },
+            });
+        });
     },
 });

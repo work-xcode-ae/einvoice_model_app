@@ -110,3 +110,25 @@ class QvaliaPartnerClient:
 
     def get_account(self, account_reg_no):
         return self.request("GET", f"/partner/{self.partner_reg_no}/account/{account_reg_no}")
+
+    # ---------------------------------------------------------- webhook (partner-level)
+    def configure_webhook(self, url, types, include_children=True):
+        """Register / replace the ONE partner webhook (full-set replace).
+
+        Qvalia's webhook is partner-level with includeChildAccounts, so every
+        child company is covered by this single subscription. ``types`` is the
+        full list of event types to receive each time."""
+        body = {"url": url, "types": list(types), "includeChildAccounts": bool(include_children)}
+        return self.request(
+            "PUT",
+            f"/partner/{self.partner_reg_no}/webhook/configure",
+            json=body,
+            headers={"Content-Type": "application/json"},
+        )
+
+    def get_webhook(self):
+        return self.request("GET", f"/partner/{self.partner_reg_no}/webhook")
+
+    def webhook_secret(self):
+        """The shared secret Qvalia signs webhook bodies with (X-Qvalia-Signature)."""
+        return self.settings.get_password("webhook_secret", raise_exception=False)

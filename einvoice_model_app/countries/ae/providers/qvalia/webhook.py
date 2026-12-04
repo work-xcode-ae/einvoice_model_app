@@ -1,0 +1,238 @@
+"""Qvalia partner webhook: the listener Qvalia calls, plus the "Configure
+Webhook" button on Qvalia Partner Settings.
+
+Qvalia's webhook is PARTNER-LEVEL: one subscription, with
+``includeChildAccounts`` so every client company is covered at once. It is a
+full-set replace — each configure call resends the complete list of event
+types to the single listener URL.
+
+Delivery is signed:
+    X-Qvalia-Signature: t=<unix>,v1=<hex>
+    v1 = HMAC-SHA256( "<t>.<raw body>", webhook_secret )
+with a 5-minute tolerance. Events are deduped on X-Qvalia-Event-Id and are
+NOT retried, so the listener must accept quickly and do its work idempotently.
+"""
+
+import hashlib
+import hmac
+import json
+import time
+
+import frappe
+from frappe import _
+from frappe.utils import now_datetime
+
+from einvoice_model_app.countries.ae.providers.qvalia.client import QvaliaPartnerClient
+
+# The events we subscribe to. Outgoing lifecycle + FTA registration signals.
+DEFAULT_EVENT_TYPES = (
+    "new_document",
+    "document_delivery",
+    "document_delayed",
+    "document_error",
+    "ae_fta_registered",
+    "ae_fta_updated",
+    "ae_fta_deregistered",
+)
+
+# Event type -> reporting status to stamp on the matching invoice. None means
+# "leave as pending" (the document is still in flight).
+EVENT_REPORTING_STATUS = {
+    "document_delivery": "reported",   # delivered and final
+    "document_error": "failed",
+    "document_delayed": None,
+}
+
+SIGNATURE_TOLERANCE_SEC = 5 * 60
+INVOICE_DOCTYPES = ("Sales Invoice", "Purchase Invoice")
+WEBHOOK_LOG = "E-Invoice Webhook Log"
+
+
+# ---------------------------------------------------------------- listener URL
+def listener_url():
+    """The public URL Qvalia should POST events to. Must be reachable from the
+    internet (the live site's domain), not a localhost bench."""
+    base = frappe.utils.get_url().rstrip("/")
+    return f"{base}/api/method/einvoice_model_app.countries.ae.providers.qvalia.webhook.receive"
+
+
+# ---------------------------------------------------------------- signature
+def _verify_signature(raw_body, header, secret):
+    """True when ``header`` ("t=..,v1=..") is a valid, in-tolerance signature
+    of ``raw_body`` for ``secret``. Empty secret or header -> False."""
+    if not secret or not header:
+        return False
+    parts = {}
+    for piece in header.split(","):
+        k, _sep, v = piece.strip().partition("=")
+        parts[k.strip()] = v.strip()
+    t, v1 = parts.get("t"), parts.get("v1")
+    if not t or not v1:
+        return False
+    try:
+        if abs(time.time() - int(t)) > SIGNATURE_TOLERANCE_SEC:
+            return False
+    except (TypeError, ValueError):
+        return False
+    if isinstance(raw_body, bytes):
+        raw_body = raw_body.decode("utf-8", "replace")
+    signed = f"{t}.{raw_body}".encode("utf-8")
+    expected = hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, v1)
+
+
+# ---------------------------------------------------------------- dispatch
+def _get(event, *keys):
+    """First present, non-empty value among ``keys`` in the event dict."""
+    for k in keys:
+        v = event.get(k)
+        if v:
+            return v
+    meta = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    for k in keys:
+        v = meta.get(k)
+        if v:
+            return v
+    return None
+
+
+def _find_invoice(integration_id):
+    """(doctype, name) of the invoice whose Document ID is this integration id,
+    or (None, None)."""
+    if not integration_id:
+        return None, None
+    for doctype in INVOICE_DOCTYPES:
+        name = frappe.db.get_value(doctype, {"custom_document_id": integration_id}, "name")
+        if name:
+            return doctype, name
+    return None, None
+
+
+def _apply_event(event_type, event):
+    """Update the matching invoice for a document lifecycle event. Returns a
+    dict of what was touched, for the log."""
+    integration_id = _get(event, "integrationId", "globalTransactionId", "documentId")
+    doctype, name = _find_invoice(integration_id)
+    reporting_status = EVENT_REPORTING_STATUS.get(event_type)
+
+    result = {
+        "document_id": integration_id,
+        "invoice_number": name,
+        "reporting_status": reporting_status,
+    }
+    if not name:
+        return result  # new_document / incoming / FTA events have no local invoice yet
+
+    doc = frappe.get_doc(doctype, name)
+    doc.db_set("custom_document_status_response", json.dumps(event, default=str), update_modified=False)
+    if reporting_status and reporting_status != (doc.get("custom_reporting_status") or "").lower():
+        doc.db_set("custom_reporting_status", reporting_status)
+
+    # On confirmed delivery, pull the signed XML / PDF if we don't have it yet.
+    if event_type == "document_delivery":
+        try:
+            from einvoice_model_app.core.status_sync import attach_missing_documents
+
+            attach_missing_documents(doctype, name)
+        except Exception:
+            frappe.log_error(frappe.get_traceback(), "Qvalia Webhook Attach Error")
+
+    frappe.db.commit()  # nosemgrep: frappe-manual-commit
+    return result
+
+
+def _log(event_type, event, applied, event_id):
+    try:
+        frappe.get_doc(
+            {
+                "doctype": WEBHOOK_LOG,
+                "event_type": event_type,
+                "document_id": applied.get("document_id"),
+                "participant_id": _get(event, "participantId", "peppolId", "tin"),
+                "status": _get(event, "status") or "",
+                "reporting_status": applied.get("reporting_status") or "",
+                "invoice_number": applied.get("invoice_number"),
+                "webhook_response": json.dumps({"event_id": event_id, "event": event}, default=str, indent=2),
+            }
+        ).insert(ignore_permissions=True)
+        frappe.db.commit()  # nosemgrep: frappe-manual-commit
+    except Exception:
+        frappe.log_error(frappe.get_traceback(), "Qvalia Webhook Log Error")
+
+
+# ---------------------------------------------------------------- the listener
+@frappe.whitelist(allow_guest=True)
+def receive(*args, **kwargs):
+    """Public endpoint Qvalia POSTs each webhook event to. Verifies the HMAC
+    signature, dedupes on the event id, then applies the event to the matching
+    invoice. Always answers 200 once accepted (Qvalia does not retry)."""
+    raw = frappe.request.get_data() if frappe.request else b""
+    headers = frappe.request.headers if frappe.request else {}
+    signature = headers.get("X-Qvalia-Signature")
+    event_id = headers.get("X-Qvalia-Event-Id")
+
+    secret = QvaliaPartnerClient().webhook_secret()
+    if not _verify_signature(raw, signature, secret):
+        frappe.local.response["http_status_code"] = 401
+        return {"status": "error", "message": "invalid signature"}
+
+    # Dedupe: Qvalia sends each event once, but a network hiccup could repeat
+    # it. Skip an event id we've already processed (24h window).
+    if event_id:
+        dedupe_key = f"qvalia_webhook_event:{event_id}"
+        if frappe.cache().get_value(dedupe_key):
+            return {"status": "ok", "deduped": True}
+        frappe.cache().set_value(dedupe_key, "1", expires_in_sec=24 * 60 * 60)
+
+    try:
+        event = json.loads(raw.decode("utf-8")) if raw else {}
+    except (ValueError, UnicodeDecodeError):
+        frappe.local.response["http_status_code"] = 400
+        return {"status": "error", "message": "invalid JSON body"}
+    if not isinstance(event, dict):
+        event = {"payload": event}
+
+    event_type = (_get(event, "type", "event", "eventType") or "unknown").strip()
+
+    try:
+        applied = _apply_event(event_type, event)
+    except Exception:
+        frappe.db.rollback()
+        frappe.log_error(frappe.get_traceback(), f"Qvalia Webhook Apply Error - {event_type}")
+        applied = {"document_id": _get(event, "integrationId"), "invoice_number": None, "reporting_status": None}
+
+    _log(event_type, event, applied, event_id)
+    return {"status": "ok", "event_type": event_type, "matched_invoice": applied.get("invoice_number")}
+
+
+# ---------------------------------------------------------------- configure button
+@frappe.whitelist()
+def configure_webhook():
+    """"Configure Webhook" on Qvalia Partner Settings: register (or replace)
+    the single partner webhook pointing at this site's listener, for every
+    child account. Needs write on the partner single (System Manager)."""
+    doc = frappe.get_single("Qvalia Partner Settings")
+    doc.check_permission("write")
+
+    if not doc.get_password("webhook_secret", raise_exception=False):
+        frappe.throw(_("Set a Webhook Secret on Qvalia Partner Settings first — Qvalia signs every event with it."))
+
+    url = listener_url()
+    client = QvaliaPartnerClient(doc)
+    r = client.configure_webhook(url, DEFAULT_EVENT_TYPES, include_children=True)
+
+    ok = r.status_code in (200, 201, 204)
+    try:
+        body = r.json() if r.content else {}
+    except ValueError:
+        body = r.text
+    message = (
+        _("Webhook registered. Qvalia will POST events to {0}.").format(url)
+        if ok
+        else _("Qvalia rejected the webhook (HTTP {0}): {1}").format(r.status_code, str(body)[:300])
+    )
+
+    doc.db_set("last_test_status", "Passed" if ok else "Failed")
+    doc.db_set("last_test_on", now_datetime())
+    doc.db_set("last_test_response", message)
+    return {"status": "success" if ok else "error", "message": message, "http_status": r.status_code, "url": url}

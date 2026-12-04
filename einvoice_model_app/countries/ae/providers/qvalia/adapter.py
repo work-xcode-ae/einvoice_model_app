@@ -15,6 +15,8 @@ Model:
     so one partner API key serves every company.
 """
 
+import base64
+import binascii
 import re
 import uuid
 
@@ -31,6 +33,7 @@ INVOICES = "invoices/outgoing"
 CREDIT_NOTES = "creditnotes/outgoing"
 INVOICES_STATUS = "invoices/outgoing/status"
 CREDIT_NOTES_STATUS = "creditnotes/outgoing/status"
+DOWNLOAD = "document/download"
 
 # Qvalia document status -> einvoice_model_app reporting status. "processed"
 # means delivered and finalized (confirmed with Qvalia). The TDD reported to
@@ -59,6 +62,28 @@ def _xml_text(xml, tag):
         return None
     m = re.search(rf"<{tag}>\s*([^<]+?)\s*</{tag}>", xml)
     return m.group(1).strip() if m else None
+
+
+def _maybe_b64_decode(raw):
+    """Return decoded bytes if ``raw`` is base64 text, else ``raw`` as bytes.
+
+    Qvalia's download may return the document already decoded, or as base64
+    text, or as JSON wrapping base64 — the adapter normalises all three."""
+    if isinstance(raw, bytes):
+        text = raw.strip()
+        # A real PDF / XML starts with %PDF or <; leave those as-is.
+        if text[:1] in (b"%", b"<", b"P") and not text[:4].isalnum():
+            return raw
+        try:
+            return base64.b64decode(text, validate=True)
+        except (binascii.Error, ValueError):
+            return raw
+    if isinstance(raw, str):
+        try:
+            return base64.b64decode(raw.strip(), validate=True)
+        except (binascii.Error, ValueError):
+            return raw.encode("utf-8")
+    return raw
 
 
 class QvaliaAdapter(BaseAdapter):
@@ -263,9 +288,54 @@ class QvaliaAdapter(BaseAdapter):
             return None
         return STATUS_MAP.get(status_text.strip().lower())
 
+    # ---------------------------------------------------------- download (phase 2b)
+    @staticmethod
+    def _download_type(doc):
+        return "creditnote" if doc.get("is_return") else "invoice"
+
+    def _download(self, doc, fmt):
+        """GET .../document/download?type=&integrationId=&format= — the signed
+        document Qvalia produced, once it has been delivered."""
+        integration_id = (doc.get("custom_document_id") or "").strip()
+        if not integration_id:
+            frappe.throw(_("This document has no Qvalia integration id yet — submit it first."))
+        path = self._transaction_path(DOWNLOAD)
+        params = {"type": self._download_type(doc), "integrationId": integration_id, "format": fmt}
+        r = self.client.request("GET", path, params=params)
+        if r.status_code != 200:
+            frappe.throw(
+                _("Qvalia document download failed (HTTP {0}): {1}").format(r.status_code, (r.text or "")[:300])
+            )
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        if "application/json" in ctype:
+            body = r.json() if r.content else {}
+            data = body.get("data") if isinstance(body, dict) else None
+            payload = data.get("content") if isinstance(data, dict) else (data if isinstance(data, str) else None)
+            if payload is None and isinstance(body, dict):
+                payload = body.get("content")
+            return _maybe_b64_decode(payload if payload is not None else r.content)
+        return _maybe_b64_decode(r.content)
+
+    def get_document_pdf(self, doctype, doc):
+        """The Factur-X / ZUGFeRD PDF/A-3 (embeds the invoice XML)."""
+        return self._download(doc, "facturx")
+
+    def get_document_xml(self, doctype, doc):
+        """The signed UBL XML. Qvalia's exact XML format parameter is not yet
+        confirmed in sandbox; "ubl" is the expected value and is corrected once
+        a delivered document is available to test against."""
+        return self._download(doc, "ubl")
+
+    # ---------------------------------------------------------- webhook (phase 2b)
+    # Qvalia's webhook is PARTNER-level, configured once on Qvalia Partner
+    # Settings (see providers/qvalia/webhook.py), not per E-Invoice Settings
+    # row, so the per-row register/subscribe/delete buttons don't apply here.
+    def register_webhook(self):
+        self._not_supported(
+            _("Per-company webhook registration (use Configure Webhook on Qvalia Partner Settings)")
+        )
+
     # ---------------------------------------------------------- later phases
-    # register_webhook / get_webhook_listener_url / ...       -> phase 2b (webhooks)
-    # get_document_xml / get_document_pdf                     -> phase 2b (download)
     # parse_incoming_invoice                                  -> phase 4 (incoming)
     # are inherited from BaseAdapter and raise a clear "not supported"
     # message until implemented.
