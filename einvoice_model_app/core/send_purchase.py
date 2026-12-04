@@ -1,0 +1,218 @@
+"""this file contains the functions to send the purchase invoice."""
+import frappe
+import json
+import requests
+from frappe import _
+from einvoice_model_app.core.provider_settings import get_active_provider_settings, is_einvoice_enabled
+from einvoice_model_app.core.registry import get_adapter
+from einvoice_model_app.core.attach import attach_document_xml as get_document_xml
+from einvoice_model_app.core.attach import attach_document_pdf as get_document_pdf
+from einvoice_model_app.core.validation import success_log
+from einvoice_model_app.core.permissions import load_invoice
+
+def send_invoice_to_provider(doc, method=None):
+    """On Purchase Invoice Submit and after JSON generation, send it"""
+
+    try:
+        settings = get_active_provider_settings(doc.company)
+        adapter = get_adapter(settings)
+
+        status_code, response_data = adapter.submit_invoice("Purchase Invoice", doc)
+
+        
+        if isinstance(response_data, (dict, list)):
+            pretty_response = json.dumps(response_data, indent=2)
+        else:
+            pretty_response = str(response_data)
+
+        html = """
+            <p><b>HTTP Status:</b> {status_code}</p>
+            <pre style="white-space:pre-wrap;background:#f6f8fa;padding:12px;
+                border-radius:6px;max-height:400px;overflow:auto;font-size:12px;">{response}</pre>
+            """.format(
+                status_code=status_code,
+                response=frappe.utils.escape_html(pretty_response),
+            )
+
+        frappe.msgprint(html, title="E-Invoice Response", wide=True)
+        return status_code, response_data
+
+    except Exception as e:
+        frappe.log_error(frappe.get_traceback(), "E-Invoice Submit Error")
+        
+        frappe.throw(
+            _("Error while sending invoice to the e-invoicing provider: {0}").format(str(e))
+        )
+
+
+from typing import Optional, Union
+from frappe.model.document import Document
+import time
+
+def _is_received_incoming_invoice(doc):
+    """True when this Purchase Invoice was imported from a received (incoming)
+    document rather than created as a self-billed invoice to send out.
+
+    The import (core.incoming.create_purchase_invoice_from_fta) stamps the PI's
+    custom_document_id with the originating E-Invoice Incoming Invoice's
+    document_id. A genuine self-billed PI has no such match before it is sent
+    (its custom_document_id is only set afterwards, to the outgoing
+    integrationId, which never matches an incoming record)."""
+    doc_id = getattr(doc, "custom_document_id", None)
+    if not doc_id:
+        return False
+    return bool(
+        frappe.db.exists("E-Invoice Incoming Invoice", {"document_id": doc_id})
+    )
+
+
+def generate_and_send_einvoice(doc, method=None):
+    """on_submit hook (hooks.py) and bulk send. Not callable from the browser."""
+    if doc.doctype != "Purchase Invoice":
+        return
+    if not is_einvoice_enabled(doc.company):
+        return  # e-invoicing is switched off for this company
+    if _is_received_incoming_invoice(doc):
+        # Received vendor invoice recorded as a PI — do not re-emit it as a
+        # self-billed document.
+        return
+
+    try:
+        settings = get_active_provider_settings(doc.company)
+        adapter = get_adapter(settings)
+
+        status_code, response_data = send_invoice_to_provider(doc)
+        if isinstance(response_data, dict):
+            response_text = json.dumps(response_data, indent=4)
+        else:
+            response_text = str(response_data)
+
+        parsed = adapter.parse_submit_response(status_code, response_data)
+        document_id = parsed.get("document_id")
+        reporting_status = parsed.get("reporting_status")
+        exchange_status = parsed.get("exchange_status")
+        invoice_status = "Success" if parsed.get("success") else "Not Submitted"
+
+        doc.db_set("custom_submit_response", response_text)
+        if status_code in (200, 201) and getattr(
+            adapter, "AUTO_FETCH_DOCUMENTS_ON_SUBMIT", True
+        ):
+           
+            retry_attempts = max(
+                1, getattr(adapter, "DOCUMENT_FETCH_RETRY_ATTEMPTS", 1)
+            )
+            retry_delay_seconds = getattr(
+                adapter, "DOCUMENT_FETCH_RETRY_DELAY_SECONDS", 0
+            )
+            for fetch_fn, file_label in (
+                (get_document_xml, "XML"),
+                (get_document_pdf, "PDF"),
+            ):
+                for attempt in range(1, retry_attempts + 1):
+                    
+                    message_log_length_before = len(frappe.local.message_log)
+                    try:
+                        fetch_fn("Purchase Invoice", doc.name)
+                        break
+                    except Exception:
+                        del frappe.local.message_log[message_log_length_before:]
+                        if attempt == retry_attempts:
+                            frappe.log_error(
+                                frappe.get_traceback(),
+                                f"E-Invoice {file_label} Fetch Error",
+                            )
+                        elif retry_delay_seconds:
+                            time.sleep(retry_delay_seconds)
+        doc.db_set("custom_einvoice_status", invoice_status)
+        
+        if not reporting_status and invoice_status == "Success":
+            reporting_status = "pending"
+        if reporting_status:
+            doc.db_set("custom_reporting_status", reporting_status)
+        if document_id:
+            doc.db_set("custom_document_id", document_id)
+        frappe.db.commit()
+        if status_code in (200, 201):
+            success_log(
+                title="E-Invoice Submitted Successfully",
+                document_id=document_id,
+                participant_id=settings.participant_id,
+                invoice_number=doc.name,
+                reporting_status=reporting_status,
+                exchange_status=exchange_status,
+                status=invoice_status,
+                submit_response=response_text,
+            )
+
+    except Exception as e:
+        frappe.log_error(frappe.get_traceback(), "E-Invoice Submit Error")
+        
+        frappe.msgprint(
+            _("E-Invoice processing failed: {0}").format(str(e))
+        )
+
+@frappe.whitelist(methods=["POST"])
+def send_einvoice(invoice_name: str):
+    """Send Invoice button. The user must be allowed to submit this invoice."""
+    from einvoice_model_app.core.permissions import load_invoice
+
+    doc = load_invoice("Purchase Invoice", invoice_name, "submit")
+    if doc.docstatus != 1:
+        frappe.throw(_("Submit the invoice first."))
+    generate_and_send_einvoice(doc)
+
+@frappe.whitelist()
+def bulk_send_invoices(invoices: list | str):
+    """Bulk send multiple invoices to the provider, with error handling and status tracking."""
+    if isinstance(invoices, str):
+        invoices = frappe.parse_json(invoices)
+
+    success = []
+    skipped = []
+    failed = []
+
+    for invoice in invoices:
+        try:
+            # Load documents
+            doc = load_invoice("Purchase Invoice", invoice, "submit")
+            einvoice_enabled = is_einvoice_enabled(doc.company)
+
+            status = doc.custom_einvoice_status
+
+            # Skip already submitted invoices
+            if status == "Success":
+                skipped.append(invoice)
+                continue
+
+            # Draft -> submit; the on_submit hook sends it
+            if doc.docstatus == 0 and einvoice_enabled:
+                doc.submit()
+                success.append(invoice)
+
+            # Already submitted -> send it now
+            elif doc.docstatus == 1 and einvoice_enabled:
+                generate_and_send_einvoice(doc)
+                success.append(invoice)
+
+        except Exception as e:
+            frappe.log_error(frappe.get_traceback(), f"E-Invoice Bulk Submission Error: {invoice}")
+            failed.append(f"{invoice} : {str(e)}")
+
+    return {
+        "success": success,
+        "skipped": skipped,
+        "failed": failed
+    }
+
+@frappe.whitelist(methods=["POST"])
+def get_document_status(invoice_name: str):
+    """Status button on Purchase Invoice. The user must be able to open the invoice."""
+    from einvoice_model_app.core.permissions import load_invoice
+    from einvoice_model_app.core.verify_token import fetch_document_status
+
+    doc = load_invoice("Purchase Invoice", invoice_name, "read")
+    try:
+        return fetch_document_status(doc)
+    except Exception as e:
+        frappe.log_error(frappe.get_traceback(), "E-Invoice Document Status Error")
+        frappe.throw(_("Failed to fetch document status: {0}").format(str(e)))

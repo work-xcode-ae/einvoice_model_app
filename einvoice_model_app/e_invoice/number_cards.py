@@ -1,0 +1,31 @@
+import frappe
+
+
+@frappe.whitelist()
+def get_not_submitted_sales_invoices(filters=None):
+    """Count submitted Sales Invoices not yet sent for e-invoicing.
+
+    custom_einvoice_status defaults to "Not Submitted" on every invoice, so a plain
+    count would include every company on the site. Count only companies that have
+    e-invoicing enabled, which is the same check submission uses: an E-Invoice
+    Settings row that is enabled and ticked Use for Submission.
+    """
+    companies = frappe.get_all(
+        "E-Invoice Settings",
+        filters={"enabled": 1, "use_for_submission": 1},
+        pluck="company",
+    )
+    route_filters = {
+        "docstatus": 1,
+        "custom_einvoice_status": "Not Submitted",
+        "company": ["in", companies],
+    }
+
+    value = frappe.db.count("Sales Invoice", filters=route_filters) if companies else 0
+
+    return {
+        "value": value,
+        "fieldtype": "Int",
+        "route": ["List", "Sales Invoice"],
+        "route_options": route_filters,
+    }
