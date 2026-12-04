@@ -368,6 +368,10 @@ def party_from_company(company_name, profile, address_name=None, endpoint_id=Non
 		# ibr-150-ae when the endpoint scheme is 0235. Prefer the legal
 		# registration (trade licence) number; fall back to the TRN.
 		"legal_id": company.get("custom_legal_registration_number") or tax_id,
+		# BTAE-15 registration-identifier type (TL/EID/PAS/CD); default to TL.
+		"legal_id_scheme": (getattr(profile, "legal_registration_types", {}) or {}).get(
+			company.get("custom_legal_registration_identifier_type")
+		) or "TL",
 		"endpoint_id": endpoint_id,
 		"endpoint_scheme": scheme,
 		"address": address,
@@ -392,6 +396,10 @@ def party_from_customer(customer_name, profile, address_name=None, endpoint_id=N
 		# ibr-149-ae when the endpoint scheme is 0235. Use the party's legal
 		# registration number when present, else the TRN.
 		"legal_id": party.get("custom_legal_registration_number") or tax_id,
+		# BTAE-16 registration-identifier type (TL/EID/PAS/CD); default to TL.
+		"legal_id_scheme": (getattr(profile, "legal_registration_types", {}) or {}).get(
+			party.get("custom_legal_registration_identifier_type")
+		) or "TL",
 		"endpoint_id": endpoint_id,
 		"endpoint_scheme": scheme,
 		"address": address,
@@ -440,7 +448,9 @@ def _party(parent, prefix_tag, info, profile):
 	ple = _add(party, "cac", "PartyLegalEntity")
 	_add(ple, "cbc", "RegistrationName", info.get("registration_name") or info["name"])
 	if info.get("legal_id"):
-		_add(ple, "cbc", "CompanyID", info["legal_id"], schemeID=info.get("legal_id_scheme"))
+		# PINT-AE ibr-173/180/181-ae: the legal-registration-identifier TYPE
+		# (BTAE-15/16) goes in @schemeAgencyID and must be TL/EID/PAS/CD.
+		_add(ple, "cbc", "CompanyID", info["legal_id"], schemeAgencyID=info.get("legal_id_scheme"))
 
 	if info.get("email") or info.get("phone"):
 		ct = _add(party, "cac", "Contact")
@@ -541,17 +551,19 @@ def build_ubl(doc, profile, supplier, customer, self_billing=False, note=None):
 	means_code = "30"
 	if doc.get("custom_payment_means_codes"):
 		means_code = profile.split_code(doc.custom_payment_means_codes)[0]
-	# BR-61 / ibr-192-ae: a credit transfer (30/58) MUST carry the payee account.
-	# Without one, omit PaymentMeans entirely rather than send an invalid
-	# credit-transfer block (a company bank account fills this in production).
-	is_credit_transfer = means_code in ("30", "58")
-	iban = _company_iban(doc.company) if (is_credit_transfer and doc.doctype == "Sales Invoice") else None
-	if iban or not is_credit_transfer:
-		pm = _add(root, "cac", "PaymentMeans")
-		_add(pm, "cbc", "PaymentMeansCode", means_code)
-		if iban:
-			acc = _add(pm, "cac", "PayeeFinancialAccount")
-			_add(acc, "cbc", "ID", iban)
+	# ibr-191-ae: a payment means code is required (except on credit notes /
+	# deemed supply). ibr-192-ae / BR-61: a credit transfer (30/58) MUST carry
+	# the payee account. With no company bank account, fall back to "1"
+	# (instrument not defined), which needs no account, so the code is still
+	# present (a company bank account restores a real credit transfer).
+	iban = _company_iban(doc.company) if (means_code in ("30", "58") and doc.doctype == "Sales Invoice") else None
+	if means_code in ("30", "58") and not iban:
+		means_code = "1"
+	pm = _add(root, "cac", "PaymentMeans")
+	_add(pm, "cbc", "PaymentMeansCode", means_code)
+	if iban:
+		acc = _add(pm, "cac", "PayeeFinancialAccount")
+		_add(acc, "cbc", "ID", iban)
 	if doc.get("payment_terms_template"):
 		pt = _add(root, "cac", "PaymentTerms")
 		_add(pt, "cbc", "Note", doc.payment_terms_template)
