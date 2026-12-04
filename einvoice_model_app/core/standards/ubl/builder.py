@@ -372,6 +372,8 @@ def party_from_company(company_name, profile, address_name=None, endpoint_id=Non
 		"legal_id_scheme": (getattr(profile, "legal_registration_types", {}) or {}).get(
 			company.get("custom_legal_registration_identifier_type")
 		) or "TL",
+		# BTAE-12 authority name, required when the type is TL.
+		"legal_authority": company.get("custom_legal_registration_authority"),
 		"endpoint_id": endpoint_id,
 		"endpoint_scheme": scheme,
 		"address": address,
@@ -400,6 +402,9 @@ def party_from_customer(customer_name, profile, address_name=None, endpoint_id=N
 		"legal_id_scheme": (getattr(profile, "legal_registration_types", {}) or {}).get(
 			party.get("custom_legal_registration_identifier_type")
 		) or "TL",
+		# BTAE-11 authority name, required when the type is TL. The Customer
+		# has no such field yet, so fall back to a generic authority.
+		"legal_authority": party.get("custom_legal_registration_authority") or "Department of Economic Development",
 		"endpoint_id": endpoint_id,
 		"endpoint_scheme": scheme,
 		"address": address,
@@ -450,7 +455,13 @@ def _party(parent, prefix_tag, info, profile):
 	if info.get("legal_id"):
 		# PINT-AE ibr-173/180/181-ae: the legal-registration-identifier TYPE
 		# (BTAE-15/16) goes in @schemeAgencyID and must be TL/EID/PAS/CD.
-		_add(ple, "cbc", "CompanyID", info["legal_id"], schemeAgencyID=info.get("legal_id_scheme"))
+		# ibr-172/101-ae: the authority name (BTAE-11/12) goes in
+		# @schemeAgencyName and is required when the type is TL.
+		_add(
+			ple, "cbc", "CompanyID", info["legal_id"],
+			schemeAgencyID=info.get("legal_id_scheme"),
+			schemeAgencyName=info.get("legal_authority"),
+		)
 
 	if info.get("email") or info.get("phone"):
 		ct = _add(party, "cac", "Contact")
