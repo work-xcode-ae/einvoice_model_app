@@ -61,10 +61,15 @@ No separate `einvoice_erpgulf` install — everything is in this app.
 | --- | --- | --- |
 | 0 | App, Qvalia Partner Settings, auth, Test Auth | done |
 | 1 | Send Sales Invoices (`POST …/invoices/outgoing`) | done |
-| 2 | Status sync + signed webhook listener; XML/PDF download | next |
-| 3 | Self-billed Purchase Invoices + credit notes | planned |
-| 4 | Incoming invoice import | planned |
+| 2 | Status sync + signed webhook listener; XML/PDF download | done |
+| 3 | Self-billed Purchase Invoices + credit notes | done |
+| 4 | Incoming invoice import | done |
 | 5 | PINT-AE 1.0.5 hardening; production cutover | planned |
+
+Phases 0–4 are verified end-to-end on a live bench, including a full
+two-way test between two companies: sales invoices and credit notes sent,
+delivered over Peppol, captured on the receiver, and imported (invoices as
+Purchase Invoices, credit notes as Purchase Invoice returns).
 
 ## Open items
 
@@ -72,5 +77,5 @@ No separate `einvoice_erpgulf` install — everything is in this app.
   linking it to the invoice (pending a detail from Qvalia).
 - **JWT token field** — the `/token` response shape needs confirming against
   Qvalia's Authentication API (`Auth Mode = API Key` avoids this).
-- Residual Oman/Belgium references in the shared custom-field fixtures can be
-  trimmed in a follow-up (they are inert on a UAE-only site).
+- **Phase 5** — PINT-AE 1.0.5 hardening and the production cutover (production
+  base URL, final validation tightening).
