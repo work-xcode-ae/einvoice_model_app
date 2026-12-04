@@ -207,6 +207,7 @@ def _extract_incoming(root, is_credit_note):
         "document_id": _node_text(root, "ID"),
         "conversion_rate": None,
         "payment_means_code": _node_text(root, "PaymentMeans", "PaymentMeansCode"),
+        "is_credit": bool(is_credit_note),
         "lines": lines,
     }
 

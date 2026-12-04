@@ -264,6 +264,9 @@ def create_purchase_invoice_from_fta(docname: str):
 
         supplier_name = parsed.get("supplier_name")
         vat_number = parsed.get("vat_number")
+        # A received credit note must become a Purchase Invoice return (debit
+        # note) with negative quantities, not a normal positive invoice.
+        is_credit = bool(parsed.get("is_credit"))
 
         # Try to find supplier by VAT or name
         # supplier = None
@@ -300,6 +303,10 @@ def create_purchase_invoice_from_fta(docname: str):
         pi = frappe.new_doc("Purchase Invoice")
         pi.company = company
         pi.supplier = supplier
+        if is_credit:
+            # Debit note / return: ERPNext requires is_return with negative
+            # quantities; it then derives negative amounts and taxes.
+            pi.is_return = 1
         pi.posting_date = parsed.get("posting_date")
         pi.due_date = parsed.get("due_date")
         pi.currency = parsed.get("currency") or "AED"
@@ -354,14 +361,22 @@ def create_purchase_invoice_from_fta(docname: str):
             if not item_code:
                 frappe.throw(_(f"Item not found: {item_name}. Please create the item first."))
 
+            qty = line.get("qty") or 1
+            amount = line.get("amount") or 0
+            if is_credit:
+                # Return lines carry negative quantity (and amount); the rate
+                # stays positive so ERPNext recomputes everything correctly.
+                qty = -abs(qty)
+                amount = -abs(amount)
+
             pi.append("items", {
                 "item_code": item_code,
                 "item_name": line.get("name"),
                 "description": line.get("description"),
-                "qty": line.get("qty") or 1,
+                "qty": qty,
                 "uom": line.get("uom") or "Nos",
                 "rate": line.get("rate") or 0,
-                "amount": line.get("amount") or 0,
+                "amount": amount,
                 "expense_account": expense_account,
             })
 
