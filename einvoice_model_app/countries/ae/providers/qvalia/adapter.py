@@ -29,6 +29,10 @@ from einvoice_model_app.countries.ae.providers.qvalia.client import QvaliaPartne
 INVOICES = "invoices/outgoing"
 CREDIT_NOTES = "creditnotes/outgoing"
 
+# Status endpoints for each outgoing document type.
+INVOICES_STATUS = "invoices/outgoing/status"
+CREDIT_NOTES_STATUS = "creditnotes/outgoing/status"
+
 # Qvalia document status -> einvoice_model_app reporting status. "processed"
 # means delivered and finalized (confirmed with Qvalia). The TDD reported to
 # the FTA is a separate message with its own status, handled in a later phase.
@@ -181,10 +185,68 @@ class QvaliaAdapter(BaseAdapter):
             "success": success,
         }
 
+    # ---------------------------------------------------------- status (phase 2)
+    @staticmethod
+    def _status_suffix(doc):
+        """A sales credit note (is_return) is tracked under
+        creditnotes/outgoing/status; a Sales Invoice under
+        invoices/outgoing/status."""
+        return CREDIT_NOTES_STATUS if doc.get("is_return") else INVOICES_STATUS
+
+    def get_document_status(self, doctype, doc):
+        """Ask Qvalia for the delivery status of a document already submitted.
+
+        Called by the 5-minute status sync and the "Get Status" button. The
+        integration id returned at submit is stored on the invoice in
+        ``custom_document_id``; we query by it. Returns the raw response for
+        the engine to store, alongside the HTTP status.
+        """
+        integration_id = (doc.get("custom_document_id") or "").strip()
+        if not integration_id:
+            frappe.throw(
+                _("No Qvalia integration id on {0} yet — submit it first.").format(doc.get("name"))
+            )
+
+        path = self._transaction_path(self._status_suffix(doc))
+        params = {"integrationId": integration_id, "includeRead": "true"}
+        r = self.client.request("GET", path, params=params)
+        return {"http_status": r.status_code, "response": _json_or_text(r)}
+
+    def get_status_from_document_status(self, body):
+        """Map Qvalia's status payload to an einvoice_model_app reporting
+        status. Qvalia returns ``{"data": [{"metadata": {"status":
+        {"status": "processed"}}}]}`` (a list, or a single object). A value
+        not yet final (pending/delayed/warning) maps to ``None`` so the sync
+        keeps polling.
+        """
+        if isinstance(body, str):
+            return None
+        if not isinstance(body, dict):
+            return None
+
+        rows = body.get("data")
+        row = None
+        if isinstance(rows, list):
+            row = rows[0] if rows else None
+        elif isinstance(rows, dict):
+            row = rows
+        if row is None:
+            # Some responses put the status at the top level.
+            row = body
+
+        metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        status_obj = metadata.get("status") if isinstance(metadata.get("status"), dict) else {}
+        raw = (status_obj.get("status") or row.get("status") or "").strip().lower()
+        return STATUS_MAP.get(raw)
+
     # ---------------------------------------------------------- later phases
-    # get_document_status / get_status_from_document_status  -> phase 2 (status)
     # register_webhook / get_webhook_listener_url / ...       -> phase 2 (webhooks)
     # get_document_xml / get_document_pdf                     -> phase 2 (download)
     # parse_incoming_invoice                                  -> phase 4 (incoming)
     # are inherited from BaseAdapter and raise a clear "not supported"
     # message until implemented.
+    #
+    # Fetching the signed XML/PDF needs the exact shape of Qvalia's
+    # document/download response, which we confirm against the live sandbox,
+    # so don't let the status sync try to attach documents yet.
+    ATTACH_DOCUMENTS_IN_SYNC = False
