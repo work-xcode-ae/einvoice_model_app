@@ -55,10 +55,27 @@ class EInvoiceSettings(Document):
 				_("The certificate must be attached as a private file. Remove it and attach it again with 'Is Private' ticked.")
 			)
 	def check_auth_fields(self):
+		# A provider that authenticates centrally (e.g. Qvalia, whose partner
+		# key lives in Qvalia Partner Settings) carries no per-row credentials,
+		# so don't demand an API Key / Client Secret on the row.
+		if not self._uses_settings_credentials():
+			return
 		if self.auth_type == "api_key" and not self.get_password("api_key", raise_exception=False):
 			frappe.throw(_("Please enter the API Key for Auth Type api_key."))
 		if self.auth_type == "oauth2" and not (self.client_id and self.get_password("client_secret", raise_exception=False)):
 			frappe.throw(_("Please enter Client ID and Client Secret for Auth Type oauth2."))
+
+	def _uses_settings_credentials(self):
+		"""Ask the provider's adapter whether credentials live on this row.
+		Defaults to True (require them) if the adapter can't be resolved."""
+		if not self.provider:
+			return True
+		try:
+			from einvoice_model_app.core.registry import get_adapter
+
+			return getattr(get_adapter(self), "USES_SETTINGS_CREDENTIALS", True)
+		except Exception:
+			return True
 
 	def check_provider_registered(self):
 		"""A row can only be saved for a provider that has an adapter in
