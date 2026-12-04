@@ -336,23 +336,36 @@ class QvaliaAdapter(BaseAdapter):
         return _maybe_b64_decode(r.content)
 
     def get_document_pdf(self, doctype, doc):
-        """A rendered PDF of the document, when the profile defines a Qvalia PDF
-        format for it. Qvalia's PDF transforms (Factur-X / ZUGFeRD / XRechnung)
-        are CII / EN16931-based and don't apply to UAE PINT (UAE VAT ids have no
-        ISO country prefix, so the transform fails BR-CO-09); the AE profile
-        leaves download_pdf_format unset, so this reports it's unavailable rather
-        than returning a Qvalia validation error."""
+        """A rendered PDF of the document.
+
+        When the profile defines a Qvalia PDF format, download it from Qvalia.
+        Otherwise fall back to ERPNext's own print format: Qvalia's PDF
+        transforms (Factur-X / ZUGFeRD / XRechnung) are CII / EN16931-based and
+        don't apply to UAE PINT (UAE VAT ids have no ISO country prefix, so the
+        transform fails BR-CO-09), so for UAE the PDF is the ERPNext print."""
         fmt = getattr(self.profile, "download_pdf_format", None)
-        if not fmt:
+        if fmt:
+            return self._download(doc, fmt)
+        return self._erpnext_print_pdf(doctype, doc)
+
+    def _erpnext_print_pdf(self, doctype, doc):
+        """Render the invoice to PDF using ERPNext's own print format (the
+        document's print_format if set, otherwise the system default)."""
+        print_format = getattr(doc, "print_format", None) or None
+        try:
+            return frappe.get_print(
+                doctype, doc.name, print_format=print_format, as_pdf=True
+            )
+        except Exception:
+            frappe.log_error(frappe.get_traceback(), "E-Invoice ERPNext Print PDF Error")
             frappe.throw(
                 _(
-                    "Qvalia's PDF formats (Factur-X / ZUGFeRD) are European CII-based and "
-                    "don't apply to {0} PINT invoices. Use the Peppol XML, or print the "
-                    "invoice from ERPNext."
-                ).format(getattr(self.profile, "country_code", "") or "this"),
-                title=_("PDF not available for this profile"),
+                    "Couldn't render the invoice PDF from ERPNext's print format. "
+                    "Open the invoice and use Print / PDF, or check that a print "
+                    "format is configured for {0}."
+                ).format(doctype),
+                title=_("PDF not available"),
             )
-        return self._download(doc, fmt)
 
     def get_document_xml(self, doctype, doc):
         """The delivered Peppol UBL XML. Qvalia's download format for it is
