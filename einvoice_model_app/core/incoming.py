@@ -3,8 +3,142 @@ create Purchase Invoices from them."""
 import frappe
 import json
 from frappe import _
+from frappe.utils.file_manager import save_file
 from einvoice_model_app.core.provider_settings import get_active_provider_settings
 from einvoice_model_app.core.registry import _providers, get_adapter
+
+INCOMING_DOCTYPE = "E-Invoice Incoming Invoice"
+
+
+# ----------------------------------------------------------------- capture
+def _enabled_qvalia_companies():
+    """Companies with an enabled Qvalia E-Invoice Settings row."""
+    return frappe.get_all(
+        "E-Invoice Settings",
+        filters={"enabled": 1, "provider": "Qvalia"},
+        pluck="company",
+    )
+
+
+def _company_for_account(account_reg_no):
+    """The company whose Qvalia account (Client ID) is ``account_reg_no``."""
+    if not account_reg_no:
+        return None
+    return frappe.db.get_value(
+        "E-Invoice Settings",
+        {"client_id": account_reg_no, "enabled": 1, "provider": "Qvalia"},
+        "company",
+    )
+
+
+def _store_incoming_record(integration_id, document, document_type="Invoice"):
+    """Create an E-Invoice Incoming Invoice for a received document, storing the
+    document content as a JSON file. Idempotent on the integration id; returns
+    the record name if newly created, else None."""
+    if not integration_id:
+        return None
+    if frappe.db.exists(INCOMING_DOCTYPE, {"document_id": integration_id}):
+        return None
+
+    doc = frappe.get_doc(
+        {
+            "doctype": INCOMING_DOCTYPE,
+            "title": integration_id,
+            "document_id": integration_id,
+            "status": "Not Submitted",
+        }
+    ).insert(ignore_permissions=True)
+
+    if document is not None:
+        content = json.dumps(document, indent=2, default=str)
+        file_doc = save_file(
+            fname=f"incoming-{integration_id}.json",
+            content=content,
+            dt=INCOMING_DOCTYPE,
+            dn=doc.name,
+            is_private=1,
+        )
+        doc.db_set("incoming_invoice_file", file_doc.file_url)
+    frappe.db.commit()  # nosemgrep: frappe-manual-commit
+    return doc.name
+
+
+def fetch_incoming_from_qvalia(company=None, unread_only=False):
+    """Pull received invoices + credit notes from Qvalia for one company (or
+    every enabled Qvalia company) and store any not seen yet. Returns the count
+    of newly stored records."""
+    companies = [company] if company else _enabled_qvalia_companies()
+    created = 0
+    for comp in companies:
+        if not comp:
+            continue
+        try:
+            adapter = get_adapter(get_active_provider_settings(comp))
+        except Exception:
+            frappe.log_error(frappe.get_traceback(), "Qvalia incoming: adapter")
+            continue
+        if not hasattr(adapter, "fetch_incoming"):
+            continue
+        for message_type in ("invoices", "creditnotes"):
+            try:
+                items = adapter.fetch_incoming(message_type=message_type, unread_only=unread_only)
+            except Exception:
+                frappe.log_error(frappe.get_traceback(), f"Qvalia incoming fetch: {message_type}")
+                continue
+            for it in items:
+                if _store_incoming_record(it.get("integration_id"), it.get("document"), it.get("document_type")):
+                    created += 1
+    return created
+
+
+def capture_incoming_event(event):
+    """Called from the webhook for a ``direction: incoming`` event: fetch that
+    one document from Qvalia by its integration id and store it. Falls back to a
+    stub record (no file) so the arrival is never lost."""
+    integration_id = (
+        event.get("integrationId") or event.get("globalTransactionId") or event.get("documentId")
+    )
+    if not integration_id:
+        return None
+    if frappe.db.exists(INCOMING_DOCTYPE, {"document_id": integration_id}):
+        return None
+
+    doc_type = (event.get("documentType") or "").lower()
+    message_type = "creditnotes" if "creditnote" in doc_type else "invoices"
+    company = _company_for_account(event.get("accountRegNo"))
+
+    document, dtype = None, "CreditNote" if message_type == "creditnotes" else "Invoice"
+    if company:
+        try:
+            adapter = get_adapter(get_active_provider_settings(company))
+            items = adapter.fetch_incoming(
+                message_type=message_type, integration_id=integration_id, include_read=True
+            )
+            for it in items:
+                if it.get("integration_id") == integration_id or len(items) == 1:
+                    document, dtype = it.get("document"), it.get("document_type") or dtype
+                    break
+        except Exception:
+            frappe.log_error(frappe.get_traceback(), "Qvalia incoming: fetch by id")
+    return _store_incoming_record(integration_id, document, dtype)
+
+
+def sync_incoming_invoices():
+    """Scheduler backup to the webhook: pull any unread received documents for
+    every enabled Qvalia company (readinvoices auto-marks them read)."""
+    try:
+        fetch_incoming_from_qvalia(unread_only=True)
+    except Exception:
+        frappe.log_error(frappe.get_traceback(), "Qvalia incoming: scheduler")
+
+
+@frappe.whitelist()
+def pull_incoming_invoices():
+    """Button: refresh received documents from Qvalia for every enabled company,
+    then report how many new ones were stored."""
+    frappe.has_permission("Purchase Invoice", "create", throw=True)
+    created = fetch_incoming_from_qvalia(unread_only=False)
+    return {"created": created}
 
 
 def _parse_with_adapter(company, invoice_json):
@@ -62,8 +196,14 @@ def _payment_means_option(code):
 
 @frappe.whitelist()
 def get_fta_incoming_invoices():
-    """Fetch E-Invoice Incoming Invoice with status Not Submitted"""
+    """Refresh received documents from Qvalia, then return the E-Invoice
+    Incoming Invoice records still Not Submitted."""
     frappe.has_permission("Purchase Invoice", "create", throw=True)
+    try:
+        fetch_incoming_from_qvalia()
+    except Exception:
+        # Still show whatever was already captured if the live pull fails.
+        frappe.log_error(frappe.get_traceback(), "Qvalia incoming: refresh on list")
     fta_invoices = frappe.db.get_all(
         'E-Invoice Incoming Invoice',
         filters={'status': 'Not Submitted'},
@@ -98,10 +238,12 @@ def create_purchase_invoice_from_fta(docname: str):
         if isinstance(file_content, bytes):
             file_content = file_content.decode("utf-8")
 
+        # Stored content is the document object as JSON; older/other files may
+        # be UBL XML. Pass whichever to the adapter, which parses both.
         try:
             invoice_json = json.loads(file_content)
-        except Exception as e:
-            frappe.throw(_(f"Invalid JSON file: {str(e)}"))
+        except (ValueError, TypeError):
+            invoice_json = file_content
 
         # 3. Let the provider's adapter read its own JSON format
         company = (

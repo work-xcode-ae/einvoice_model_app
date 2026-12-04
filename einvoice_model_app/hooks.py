@@ -120,6 +120,9 @@ scheduler_events = {
         "*/5 * * * *": [
             "einvoice_model_app.core.status_sync.sync_pending_invoices",
         ],
+        "*/15 * * * *": [
+            "einvoice_model_app.core.incoming.sync_incoming_invoices",
+        ],
     }
 }
 

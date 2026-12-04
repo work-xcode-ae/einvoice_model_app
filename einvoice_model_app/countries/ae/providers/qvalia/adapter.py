@@ -41,6 +41,16 @@ SELF_BILLED_INVOICES_STATUS = "selfbillinginvoices/outgoing/status"
 SELF_BILLED_CREDIT_NOTES_STATUS = "selfbillingcreditnotes/outgoing/status"
 DOWNLOAD = "document/download"
 
+# Incoming (received) documents. The list endpoint returns everything;
+# ``/readinvoices`` returns only unread messages and auto-marks them read
+# (Qvalia Transaction API). Response: {"status":..,"data":[{"integrationId":..,
+# "Invoice"|"CreditNote": {..the document..}}]}.
+INCOMING_INVOICES = "invoices/incoming"
+INCOMING_CREDIT_NOTES = "creditnotes/incoming"
+INCOMING_READ_SEGMENT = "readinvoices"
+# The data-item key that carries the document, by message type.
+INCOMING_DOC_KEY = {"invoices": "Invoice", "creditnotes": "CreditNote"}
+
 # Qvalia document status -> einvoice_model_app reporting status. "processed"
 # means delivered and finalized (confirmed with Qvalia). The TDD reported to
 # the FTA is a separate message with its own status, handled in a later phase.
@@ -90,6 +100,152 @@ def _maybe_b64_decode(raw):
         except (binascii.Error, ValueError):
             return raw.encode("utf-8")
     return raw
+
+
+# ---------------------------------------------------------- incoming UBL parsing
+# A small, format-agnostic tree so one extractor serves both raw UBL XML and
+# Qvalia's xml-to-json representation. Each node is {"text": str|None,
+# "kids": {local_name: [node, ...]}}. Namespaces / prefixes are stripped.
+def _localname(tag):
+    tag = str(tag)
+    if "}" in tag:  # "{ns}Local"
+        tag = tag.split("}", 1)[1]
+    if ":" in tag:  # "cbc:Local"
+        tag = tag.split(":", 1)[1]
+    return tag
+
+
+def _xml_node(elem):
+    node = {"text": (elem.text or "").strip() or None, "kids": {}}
+    for child in elem:
+        node["kids"].setdefault(_localname(child.tag), []).append(_xml_node(child))
+    return node
+
+
+def _json_node(obj):
+    """Normalise one Qvalia xml-to-json value into a tree node. Handles plain
+    scalars, the {"_": text, "$": attrs} convention, and nested objects/lists."""
+    node = {"text": None, "kids": {}}
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key == "$":  # attributes
+                continue
+            if key == "_":  # text content
+                node["text"] = (str(value).strip() or None) if value is not None else None
+                continue
+            ln = _localname(key)
+            for item in (value if isinstance(value, list) else [value]):
+                node["kids"].setdefault(ln, []).append(_json_node(item))
+    elif obj is not None:
+        node["text"] = str(obj).strip() or None
+    return node
+
+
+def _kid(node, name):
+    kids = node["kids"].get(name) if node else None
+    return kids[0] if kids else None
+
+
+def _kids(node, name):
+    return (node["kids"].get(name) if node else None) or []
+
+
+def _node_text(node, *names):
+    for name in names:
+        node = _kid(node, name)
+        if node is None:
+            return None
+    return node["text"] if node else None
+
+
+def _incoming_num(val):
+    if val is None:
+        return None
+    try:
+        return float(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_incoming(root, is_credit_note):
+    """Common-shape dict from a normalised UBL Invoice/CreditNote node."""
+    party = None
+    asp = _kid(root, "AccountingSupplierParty")
+    if asp:
+        party = _kid(asp, "Party")
+
+    supplier_name = _node_text(party, "PartyLegalEntity", "RegistrationName") or _node_text(
+        party, "PartyName", "Name"
+    )
+    vat_number = _node_text(party, "PartyTaxScheme", "CompanyID") or _node_text(
+        party, "PartyLegalEntity", "CompanyID"
+    )
+
+    line_tag = "CreditNoteLine" if is_credit_note else "InvoiceLine"
+    qty_tag = "CreditedQuantity" if is_credit_note else "InvoicedQuantity"
+
+    lines = []
+    for ln in _kids(root, line_tag):
+        item = _kid(ln, "Item")
+        name = _node_text(item, "Name")
+        lines.append({
+            "name": name,
+            "description": _node_text(item, "Description") or name,
+            "qty": _incoming_num(_node_text(ln, qty_tag)) or 1,
+            "uom": None,  # unitCode is an attribute; importer defaults to Nos
+            "rate": _incoming_num(_node_text(ln, "Price", "PriceAmount")),
+            "amount": _incoming_num(_node_text(ln, "LineExtensionAmount")),
+            "vat_rate": _incoming_num(_node_text(item, "ClassifiedTaxCategory", "Percent")),
+        })
+
+    return {
+        "supplier_name": supplier_name,
+        "vat_number": vat_number,
+        "posting_date": _node_text(root, "IssueDate"),
+        "due_date": _node_text(root, "DueDate"),
+        "currency": _node_text(root, "DocumentCurrencyCode"),
+        "document_id": _node_text(root, "ID"),
+        "conversion_rate": None,
+        "payment_means_code": _node_text(root, "PaymentMeans", "PaymentMeansCode"),
+        "lines": lines,
+    }
+
+
+def _parse_incoming_ubl_xml(text):
+    # Incoming XML is external; parse it with defused settings (no external
+    # entities / DTDs) to avoid XXE and billion-laughs. Fall back to the stdlib
+    # parser with the same hardening if defusedxml isn't installed.
+    try:
+        from defusedxml.ElementTree import fromstring as _fromstring
+    except ImportError:
+        import xml.etree.ElementTree as _ET
+
+        def _fromstring(src):
+            parser = _ET.XMLParser()
+            # Disable entity expansion on the underlying expat parser.
+            try:
+                parser.parser.DefaultHandler = lambda data: None
+                parser.entity = {}
+            except Exception:
+                pass
+            return _ET.fromstring(src, parser=parser)
+
+    try:
+        root_el = _fromstring(text)
+    except Exception:
+        return {}
+    return _extract_incoming(_xml_node(root_el), _localname(root_el.tag) == "CreditNote")
+
+
+def _parse_incoming_ubl_json(obj):
+    root = _json_node(obj)
+    # Unwrap if the object is still {"Invoice": {...}} / {"CreditNote": {...}}.
+    for wrap in ("Invoice", "CreditNote"):
+        inner = _kid(root, wrap)
+        if inner is not None:
+            return _extract_incoming(inner, wrap == "CreditNote")
+    is_cn = bool(root["kids"].get("CreditNoteLine"))
+    return _extract_incoming(root, is_cn)
 
 
 class QvaliaAdapter(BaseAdapter):
@@ -382,7 +538,83 @@ class QvaliaAdapter(BaseAdapter):
             _("Per-company webhook registration (use Configure Webhook on Qvalia Partner Settings)")
         )
 
-    # ---------------------------------------------------------- later phases
-    # parse_incoming_invoice                                  -> phase 4 (incoming)
-    # are inherited from BaseAdapter and raise a clear "not supported"
-    # message until implemented.
+    # ---------------------------------------------------------- incoming (phase 4)
+    @staticmethod
+    def _incoming_base(message_type):
+        return INCOMING_CREDIT_NOTES if message_type == "creditnotes" else INCOMING_INVOICES
+
+    def fetch_incoming(self, message_type="invoices", integration_id=None,
+                       unread_only=False, include_read=True, limit=50):
+        """Fetch received documents for this company's Qvalia account.
+
+        ``unread_only`` uses the /readinvoices endpoint (returns only unread and
+        auto-marks them read); otherwise the plain /incoming list is used.
+        Returns a list of {"integration_id", "document_type", "document", "raw"}
+        where ``document`` is the invoice object Qvalia returns under its type
+        key ("Invoice"/"CreditNote")."""
+        base = self._incoming_base(message_type)
+        suffix = f"{base}/{INCOMING_READ_SEGMENT}" if unread_only else base
+        params = {"limit": limit}
+        if integration_id:
+            params["integrationId"] = integration_id
+        # includeRead only matters on the read endpoint; harmless otherwise.
+        if include_read:
+            params["includeRead"] = "true"
+
+        path = self._transaction_path(suffix)
+        r = self.client.request("GET", path, params=params)
+        if r.status_code == 204 or not (r.content or b"").strip():
+            return []
+        if r.status_code != 200:
+            frappe.throw(
+                _("Qvalia incoming fetch failed (HTTP {0}): {1}").format(
+                    r.status_code, (r.text or "")[:300]
+                )
+            )
+
+        body = _json_or_text(r)
+        doc_key = INCOMING_DOC_KEY.get(message_type, "Invoice")
+        items = []
+        data = body.get("data") if isinstance(body, dict) else body
+        for entry in data if isinstance(data, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            integ = entry.get("integrationId") or entry.get("globalTransactionId")
+            # The document sits under the type key; fall back to the first
+            # nested object that isn't a known scalar field.
+            document = entry.get(doc_key) or entry.get("Invoice") or entry.get("CreditNote")
+            if document is None:
+                for k, v in entry.items():
+                    if k not in ("integrationId", "globalTransactionId", "documentId") and isinstance(v, (dict, list)):
+                        document = v
+                        break
+            items.append({
+                "integration_id": integ,
+                "document_type": doc_key,
+                "document": document,
+                "raw": entry,
+            })
+        return items
+
+    def parse_incoming_invoice(self, invoice):
+        """Turn one received document (the object Qvalia returns, or UBL XML)
+        into the common shape the shared import uses.
+
+        PROVISIONAL: Qvalia's incoming JSON field layout isn't documented, so
+        this walks the structure by UBL local-names and also handles raw UBL
+        XML (which the PINT-AE builder here produces, so its shape is known).
+        Validate against a real captured payload before relying on it."""
+        if isinstance(invoice, (bytes, str)):
+            text = invoice.decode("utf-8") if isinstance(invoice, bytes) else invoice
+            if text.lstrip().startswith("<"):
+                return _parse_incoming_ubl_xml(text)
+            try:
+                import json as _json
+                invoice = _json.loads(text)
+            except ValueError:
+                return {}
+        if not isinstance(invoice, dict):
+            return {}
+        return _parse_incoming_ubl_json(invoice)
+
+    # parse is also reachable via the shared incoming import in core/incoming.py.

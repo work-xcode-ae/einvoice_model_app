@@ -132,6 +132,26 @@ def _apply_event(event_type, event):
     """Update the matching invoice for a document lifecycle event. Returns a
     dict of what was touched, for the log."""
     integration_id = _get(event, "integrationId", "globalTransactionId", "documentId")
+
+    # Received document: capture it into E-Invoice Incoming Invoice (fetch its
+    # content from Qvalia). This is a document arriving for us, not a status
+    # update on something we sent, so handle it before the outgoing matching.
+    direction = (_get(event, "direction") or "").strip().lower()
+    if direction == "incoming":
+        incoming_name = None
+        try:
+            from einvoice_model_app.core.incoming import capture_incoming_event
+
+            incoming_name = capture_incoming_event(event)
+        except Exception:
+            frappe.log_error(frappe.get_traceback(), "Qvalia Webhook Incoming Capture")
+        return {
+            "document_id": integration_id,
+            "invoice_number": incoming_name,
+            "reporting_status": None,
+            "incoming": True,
+        }
+
     doctype, name = _find_invoice(integration_id)
     reporting_status = EVENT_REPORTING_STATUS.get(event_type)
 
@@ -141,7 +161,7 @@ def _apply_event(event_type, event):
         "reporting_status": reporting_status,
     }
     if not name:
-        return result  # new_document / incoming / FTA events have no local invoice yet
+        return result  # new_document / FTA events with no local invoice yet
 
     doc = frappe.get_doc(doctype, name)
     doc.db_set("custom_document_status_response", json.dumps(event, default=str), update_modified=False)
