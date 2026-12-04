@@ -1,9 +1,10 @@
 """Qvalia provider adapter for einvoice_erpgulf (UAE, PINT-AE).
 
-Phase 0: authentication and the "Test Auth" check only. Sending, status
-sync, document download, webhooks and incoming import are added in later
-phases; until then the inherited BaseAdapter methods raise a clear
-"not supported" message rather than a traceback.
+Phase 0-1: authentication, the "Test Auth" check, and sending Sales Invoices
+(and sales credit notes). Status sync, document download, webhooks and
+incoming import are added in later phases; until then the inherited
+BaseAdapter methods raise a clear "not supported" message rather than a
+traceback.
 
 Model:
   * Shared partner credentials live once in Qvalia Partner Settings.
@@ -14,12 +15,39 @@ Model:
     so one partner API key serves every company.
 """
 
+import uuid
+
 import frappe
 from frappe import _
 from frappe.utils import now_datetime
 
 from einvoice_erpgulf.core.base import BaseAdapter
 from einvoice_model_app.countries.ae.providers.qvalia.client import QvaliaPartnerClient
+
+# Outgoing document paths, appended to
+# /partner/{partnerRegNo}/transaction/{accountRegNo}/
+INVOICES = "invoices/outgoing"
+CREDIT_NOTES = "creditnotes/outgoing"
+
+# Qvalia document status -> einvoice_erpgulf reporting status. "processed"
+# means delivered and finalized (confirmed with Qvalia). The TDD reported to
+# the FTA is a separate message with its own status, handled in a later phase.
+STATUS_MAP = {
+    "processed": "reported",
+    "processed_with_warning": "reported",
+    "pending": None,
+    "delayed": None,
+    "warning": None,
+    "error": "failed",
+    "rejected": "rejected",
+}
+
+
+def _json_or_text(response):
+    try:
+        return response.json()
+    except Exception:
+        return response.text
 
 
 class QvaliaAdapter(BaseAdapter):
@@ -85,11 +113,78 @@ class QvaliaAdapter(BaseAdapter):
         self.settings.db_set("last_test_on", now_datetime())
         return {"status": "success" if ok else "error", "message": message, "response": message}
 
+    # ---------------------------------------------------------- send (phase 1)
+    @staticmethod
+    def _outgoing_suffix(doc):
+        """A sales credit note (is_return) goes to creditnotes/outgoing; a
+        normal Sales Invoice to invoices/outgoing."""
+        return CREDIT_NOTES if doc.get("is_return") else INVOICES
+
+    def _idempotency_key(self, doc):
+        """Stable key per invoice, so a retry replays Qvalia's first response
+        instead of creating a duplicate. Matches Qvalia's ^[\\w.:@+-]+$ rule."""
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"qvalia:{doc.doctype}:{doc.name}"))
+
+    def submit_invoice(self, doctype, doc, json_data=None):
+        """Build the PINT-AE UBL for a Sales Invoice and POST it to Qvalia.
+
+        Purchase Invoices (self-billed) are added in phase 3; routing them
+        here would send them to the wrong endpoint, so they are refused for
+        now with a clear message.
+        """
+        if doctype != "Sales Invoice":
+            self._not_supported(_("Submitting {0} through Qvalia").format(doctype))
+
+        xml = self.build_ubl(doc)
+        # save_outgoing_payload stores JSON, so wrap the XML we actually send.
+        self.save_outgoing_payload(
+            doc, {"content_type": "application/xml", "ubl_xml": xml.decode("utf-8")}
+        )
+
+        path = self._transaction_path(self._outgoing_suffix(doc))
+        headers = {
+            "Content-Type": "application/xml",
+            "Idempotency-Key": self._idempotency_key(doc),
+        }
+        r = self.client.request("POST", path, data=xml, headers=headers)
+        return r.status_code, _json_or_text(r)
+
+    def parse_submit_response(self, status_code, response_data):
+        """Pull the integration id and success flag out of Qvalia's response.
+
+        Success: 200/201 with a body, or 204 (accepted, no body). A 409 means
+        the document was already sent (same Idempotency-Key or document id);
+        Qvalia returns the original integration id in metadata, so treat it as
+        success and keep that id.
+        """
+        body = response_data if isinstance(response_data, dict) else {}
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+        metadata = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
+
+        integration_id = (
+            data.get("integrationId")
+            or body.get("integrationId")
+            or metadata.get("integrationId")
+        )
+
+        success = False
+        if status_code in (200, 201, 204):
+            success = (body.get("status") or "").lower() != "error"
+        elif status_code == 409 and integration_id:
+            # Already submitted — idempotent, not an error.
+            success = True
+
+        return {
+            "document_id": integration_id,
+            "reporting_status": None,
+            "exchange_status": None,
+            "success": success,
+        }
+
     # ---------------------------------------------------------- later phases
-    # submit_invoice / parse_submit_response            -> phase 1
-    # get_document_status / get_status_from_...          -> phase 2
-    # register_webhook / get_webhook_listener_url / ...  -> phase 2
-    # get_document_xml / get_document_pdf                -> phase 2
-    # parse_incoming_invoice                             -> phase 4
+    # get_document_status / get_status_from_document_status  -> phase 2 (status)
+    # register_webhook / get_webhook_listener_url / ...       -> phase 2 (webhooks)
+    # get_document_xml / get_document_pdf                     -> phase 2 (download)
+    # parse_incoming_invoice                                  -> phase 4 (incoming)
     # are inherited from BaseAdapter and raise a clear "not supported"
     # message until implemented.
