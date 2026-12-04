@@ -1,6 +1,14 @@
 MIT License
 
 Copyright (c) 2026 Model Financial Consulting L.L.C
+Portions copyright (c) ERPGulf (https://www.erpgulf.com)
+
+This software is derived from einvoice_erpgulf
+(https://github.com/ERPGulf/einvoice_erpgulf), used under the MIT License.
+The e-invoicing engine — the core/ package, the PINT-AE UBL builder, the
+UAE country profile and the submit/status/webhook machinery — originates
+there. Modifications, the UAE-only build and the Qvalia integration are
+copyright (c) 2026 Model Financial Consulting L.L.C.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
