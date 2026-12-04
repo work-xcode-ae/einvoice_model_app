@@ -33,6 +33,12 @@ INVOICES = "invoices/outgoing"
 CREDIT_NOTES = "creditnotes/outgoing"
 INVOICES_STATUS = "invoices/outgoing/status"
 CREDIT_NOTES_STATUS = "creditnotes/outgoing/status"
+# Self-billed documents (buyer issues on the supplier's behalf): a Purchase
+# Invoice goes out as a self-billed invoice / credit note.
+SELF_BILLED_INVOICES = "selfbillinginvoices/outgoing"
+SELF_BILLED_CREDIT_NOTES = "selfbillingcreditnotes/outgoing"
+SELF_BILLED_INVOICES_STATUS = "selfbillinginvoices/outgoing/status"
+SELF_BILLED_CREDIT_NOTES_STATUS = "selfbillingcreditnotes/outgoing/status"
 DOWNLOAD = "document/download"
 
 # Qvalia document status -> einvoice_model_app reporting status. "processed"
@@ -155,12 +161,18 @@ class QvaliaAdapter(BaseAdapter):
         self.settings.db_set("last_test_on", now_datetime())
         return {"status": "success" if ok else "error", "message": message, "response": message}
 
-    # ---------------------------------------------------------- send (phase 1)
+    # ---------------------------------------------------------- send (phase 1 + 3)
     @staticmethod
     def _outgoing_suffix(doc):
-        """A sales credit note (is_return) goes to creditnotes/outgoing; a
-        normal Sales Invoice to invoices/outgoing."""
-        return CREDIT_NOTES if doc.get("is_return") else INVOICES
+        """Which outgoing endpoint this document goes to:
+        - Sales Invoice      -> invoices/outgoing   (creditnotes/outgoing if is_return)
+        - Purchase Invoice   -> selfbillinginvoices/outgoing   (selfbillingcreditnotes
+          /outgoing if is_return) — a purchase invoice is sent as a self-billed
+          document (the buyer issues it on the supplier's behalf)."""
+        is_return = doc.get("is_return")
+        if doc.doctype == "Purchase Invoice":
+            return SELF_BILLED_CREDIT_NOTES if is_return else SELF_BILLED_INVOICES
+        return CREDIT_NOTES if is_return else INVOICES
 
     def _idempotency_key(self, doc):
         """Stable key per invoice, so a retry replays Qvalia's first response
@@ -168,13 +180,14 @@ class QvaliaAdapter(BaseAdapter):
         return str(uuid.uuid5(uuid.NAMESPACE_URL, f"qvalia:{doc.doctype}:{doc.name}"))
 
     def submit_invoice(self, doctype, doc, json_data=None):
-        """Build the PINT-AE UBL for a Sales Invoice and POST it to Qvalia.
+        """Build the PINT-AE UBL and POST it to Qvalia.
 
-        Purchase Invoices (self-billed) are added in phase 3; routing them
-        here would send them to the wrong endpoint, so they are refused for
-        now with a clear message.
+        Sales Invoices go out as invoices / credit notes; Purchase Invoices go
+        out as self-billed invoices / credit notes. The builder (via BaseAdapter
+        .build_ubl) already sets the self-billing profile and parties for a
+        Purchase Invoice; the endpoint is chosen by _outgoing_suffix.
         """
-        if doctype != "Sales Invoice":
+        if doctype not in ("Sales Invoice", "Purchase Invoice"):
             self._not_supported(_("Submitting {0} through Qvalia").format(doctype))
 
         xml = self.build_ubl(doc)
@@ -235,9 +248,12 @@ class QvaliaAdapter(BaseAdapter):
     # ---------------------------------------------------------- status (phase 2a)
     @staticmethod
     def _status_suffix(doc):
-        """A sales credit note reads its status from creditnotes/outgoing/status;
-        a normal Sales Invoice from invoices/outgoing/status."""
-        return CREDIT_NOTES_STATUS if doc.get("is_return") else INVOICES_STATUS
+        """The status endpoint matching this document's outgoing endpoint
+        (self-billed for a Purchase Invoice)."""
+        is_return = doc.get("is_return")
+        if doc.doctype == "Purchase Invoice":
+            return SELF_BILLED_CREDIT_NOTES_STATUS if is_return else SELF_BILLED_INVOICES_STATUS
+        return CREDIT_NOTES_STATUS if is_return else INVOICES_STATUS
 
     def get_document_status(self, doctype, doc):
         """Ask Qvalia for the current delivery status of a document we sent.
@@ -291,7 +307,10 @@ class QvaliaAdapter(BaseAdapter):
     # ---------------------------------------------------------- download (phase 2b)
     @staticmethod
     def _download_type(doc):
-        return "creditnote" if doc.get("is_return") else "invoice"
+        is_return = doc.get("is_return")
+        if doc.doctype == "Purchase Invoice":
+            return "selfbillingcreditnote" if is_return else "selfbillinginvoice"
+        return "creditnote" if is_return else "invoice"
 
     def _download(self, doc, fmt):
         """GET .../document/download?type=&integrationId=&format= — the signed
@@ -325,12 +344,13 @@ class QvaliaAdapter(BaseAdapter):
         than returning a Qvalia validation error."""
         fmt = getattr(self.profile, "download_pdf_format", None)
         if not fmt:
-            self._not_supported(
+            frappe.throw(
                 _(
-                    "PDF download for {0} invoices — Qvalia's PDF formats "
-                    "(Factur-X/ZUGFeRD) are European CII-based and don't apply to this "
-                    "profile. Use the Peppol XML, or print the invoice from ERPNext."
-                ).format(getattr(self.profile, "country_code", ""))
+                    "Qvalia's PDF formats (Factur-X / ZUGFeRD) are European CII-based and "
+                    "don't apply to {0} PINT invoices. Use the Peppol XML, or print the "
+                    "invoice from ERPNext."
+                ).format(getattr(self.profile, "country_code", "") or "this"),
+                title=_("PDF not available for this profile"),
             )
         return self._download(doc, fmt)
 
