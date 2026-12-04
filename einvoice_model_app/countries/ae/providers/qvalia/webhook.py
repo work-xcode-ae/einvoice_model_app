@@ -210,12 +210,14 @@ def receive(*args, **kwargs):
 def configure_webhook():
     """"Configure Webhook" on Qvalia Partner Settings: register (or replace)
     the single partner webhook pointing at this site's listener, for every
-    child account. Needs write on the partner single (System Manager)."""
+    child account. Needs write on the partner single (System Manager).
+
+    Qvalia GENERATES the signing secret and returns it (``data.signingSecret``)
+    only on the PUT that first creates the subscription — we capture it into
+    the Webhook Secret field right away, since it can't be shown again (a later
+    update PUT returns no secret and the stored one is kept)."""
     doc = frappe.get_single("Qvalia Partner Settings")
     doc.check_permission("write")
-
-    if not doc.get_password("webhook_secret", raise_exception=False):
-        frappe.throw(_("Set a Webhook Secret on Qvalia Partner Settings first — Qvalia signs every event with it."))
 
     url = listener_url()
     client = QvaliaPartnerClient(doc)
@@ -225,14 +227,35 @@ def configure_webhook():
     try:
         body = r.json() if r.content else {}
     except ValueError:
-        body = r.text
-    message = (
-        _("Webhook registered. Qvalia will POST events to {0}.").format(url)
-        if ok
-        else _("Qvalia rejected the webhook (HTTP {0}): {1}").format(r.status_code, str(body)[:300])
-    )
+        body = {}
+    data = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
+    signing_secret = data.get("signingSecret")
+    webhook_id = data.get("id")
+
+    if ok and signing_secret:
+        # Password field — set + save so Frappe stores it encrypted.
+        doc.webhook_secret = signing_secret
+        doc.save(ignore_permissions=True)
+        secret_note = _(" Signing secret captured and stored.")
+    elif ok:
+        secret_note = _(" (No new signing secret returned — the stored one is kept.)")
+    else:
+        secret_note = ""
+
+    if ok:
+        message = _("Webhook registered. Qvalia will POST events to {0}.{1}").format(url, secret_note)
+    else:
+        message = _("Qvalia rejected the webhook (HTTP {0}): {1}").format(r.status_code, str(body)[:300])
 
     doc.db_set("last_test_status", "Passed" if ok else "Failed")
     doc.db_set("last_test_on", now_datetime())
-    doc.db_set("last_test_response", message)
-    return {"status": "success" if ok else "error", "message": message, "http_status": r.status_code, "url": url}
+    doc.db_set(
+        "last_test_response", message + (f"\nwebhookId: {webhook_id}" if webhook_id else "")
+    )
+    return {
+        "status": "success" if ok else "error",
+        "message": message,
+        "http_status": r.status_code,
+        "url": url,
+        "webhook_id": webhook_id,
+    }
