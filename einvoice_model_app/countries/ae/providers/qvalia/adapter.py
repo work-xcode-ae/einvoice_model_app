@@ -303,20 +303,35 @@ class QvaliaAdapter(BaseAdapter):
         return self.client.fetch_token()
 
     def verify_auth(self):
-        """"Test Auth" button: confirm the partner credentials work and that
-        this company's Qvalia account is reachable over the API."""
+        """"Test Connection" button: confirm the credentials reach this
+        company's Qvalia account.
+
+        A per-company API key is scoped to that account's transaction (and
+        webhook) endpoints, and is usually NOT allowed on the partner's
+        account-management endpoint. So probe the transaction endpoint the key
+        is actually used for; fall back to the account-management endpoint only
+        when the partner key is in use."""
+        account_key = self.client.using_account_key
+        cred_label = _("API Key on this company's E-Invoice Config tab") if account_key else _("partner API Key on Qvalia Partner Settings")
         ok, message = False, ""
         try:
-            r = self.client.get_account(self.account_reg_no)
-            if r.status_code == 200:
+            if account_key:
+                # List one outgoing invoice: a lightweight, account-scoped GET.
+                r = self.client.request(
+                    "GET", self._transaction_path("invoices/outgoing"), params={"limit": 1}
+                )
+            else:
+                r = self.client.get_account(self.account_reg_no)
+
+            if r.status_code in (200, 204):
                 ok = True
                 message = _("Connection OK — Qvalia account {0} is reachable.").format(self.account_reg_no)
             elif r.status_code in (401, 403):
-                message = _("Qvalia rejected the partner credentials. Check Qvalia Partner Settings.")
+                message = _("Qvalia rejected the credentials. Check the {0}.").format(cred_label)
             elif r.status_code == 404:
                 message = _(
                     "Qvalia account {0} was not found, or API integration is not enabled on it "
-                    "(appFeatures.apiIntegration)."
+                    "(appFeatures.apiIntegration in the portal)."
                 ).format(self.account_reg_no)
             else:
                 message = _("Unexpected response HTTP {0}: {1}").format(r.status_code, (r.text or "")[:300])
