@@ -316,20 +316,79 @@ class QvaliaAdapter(BaseAdapter):
         ok, message = False, ""
         diag = []
         try:
-            # For a per-company key, show the token exchange outcome explicitly
-            # so a failure there is distinguishable from a failure on the call.
+            # For a per-company key, run a one-shot probe matrix so we can see
+            # EXACTLY which path + auth Qvalia accepts for an account-scoped key.
+            # A per-company key is account-scoped, so it may not be allowed on the
+            # partner-prefixed proxy path (/partner/{p}/transaction/{a}/...) at
+            # all; the bare Transaction API path (/transaction/{a}/...) may be the
+            # one it's authorised for. We don't print the token or the key.
             if account_key:
                 import requests as _rq
+                from .client import _extract_token
 
-                token_url = f"{self.client.base_url()}/token/{self.account_reg_no}"
-                tr = _rq.post(token_url, headers={"Authorization": self.client._api_key()}, timeout=30)
-                diag.append(f"POST /token/{self.account_reg_no} -> HTTP {tr.status_code}")
-                if tr.status_code not in (200, 201):
-                    diag.append(f"token body: {(tr.text or '')[:200]}")
-                r = self.client.request(
-                    "GET", self._transaction_path("invoices/outgoing"), params={"limit": 1}
+                base = self.client.base_url()
+                raw_key = self.client._api_key()
+
+                # 1) Token exchange: reveal the response SHAPE (not the value).
+                tr = _rq.post(
+                    f"{base}/token/{self.account_reg_no}",
+                    headers={"Authorization": raw_key},
+                    timeout=30,
                 )
-                diag.append(f"GET invoices/outgoing -> HTTP {r.status_code}")
+                diag.append(f"POST /token/{self.account_reg_no} -> HTTP {tr.status_code}")
+                token = None
+                try:
+                    tbody = tr.json() if tr.content else {}
+                except ValueError:
+                    tbody = {}
+                if isinstance(tbody, dict):
+                    diag.append("  token resp keys: " + ",".join(tbody.keys()))
+                    d = tbody.get("data")
+                    if isinstance(d, dict):
+                        diag.append("  token data keys: " + ",".join(d.keys()))
+                    elif d is not None:
+                        diag.append(f"  token data type: {type(d).__name__}")
+                    token = _extract_token(tbody)
+                if not token and tr.text and not tr.text.lstrip().startswith("{"):
+                    token = tr.text.strip()
+                if token:
+                    parts = str(token).count(".") + 1
+                    diag.append(f"  extracted token: len={len(str(token))}, dot-parts={parts}")
+                else:
+                    diag.append("  extracted token: NONE")
+
+                bearer = {"Authorization": f"Bearer {token}"} if token else None
+                rawh = {"Authorization": raw_key}
+                partner_path = f"{base}/partner/{self.client.partner_reg_no}/transaction/{self.account_reg_no}/invoices/outgoing"
+                bare_path = f"{base}/transaction/{self.account_reg_no}/invoices/outgoing"
+
+                # 2) Probe matrix: {partner-prefixed, bare} x {Bearer, raw key}.
+                probes = []
+                if bearer:
+                    probes.append(("A partner+Bearer", partner_path, bearer))
+                probes.append(("B partner+raw", partner_path, rawh))
+                if bearer:
+                    probes.append(("C bare+Bearer", bare_path, bearer))
+                probes.append(("D bare+raw", bare_path, rawh))
+
+                r = None
+                for label, url, hdrs in probes:
+                    try:
+                        pr = _rq.get(url, headers=hdrs, params={"limit": 1}, timeout=30)
+                    except Exception as pe:
+                        diag.append(f"{label} -> ERROR {pe}")
+                        continue
+                    note = ""
+                    if pr.status_code not in (200, 204):
+                        note = " " + (pr.text or "")[:120].replace("\n", " ")
+                    diag.append(f"{label} -> HTTP {pr.status_code}{note}")
+                    if pr.status_code in (200, 204) and r is None:
+                        r = pr
+                        diag.append(f"  >> WORKING COMBO: {label}")
+                if r is None:
+                    # none worked; keep the partner+Bearer (or first) result for
+                    # the headline status line
+                    r = _rq.get(partner_path, headers=bearer or rawh, params={"limit": 1}, timeout=30)
             else:
                 r = self.client.get_account(self.account_reg_no)
                 diag.append(f"GET account/{self.account_reg_no} -> HTTP {r.status_code}")
