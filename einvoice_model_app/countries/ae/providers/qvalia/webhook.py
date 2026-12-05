@@ -371,6 +371,7 @@ def configure_company_webhook(company):
     first create; it is captured onto the backing E-Invoice Settings row (and
     shown, read-only, on the Company tab)."""
     from einvoice_model_app.core.einvoice_config import get_backing_row
+    from einvoice_model_app.countries.ae.providers.qvalia.client import get_partner_settings
 
     frappe.has_permission("Company", "write", doc=company, throw=True)
     row = get_backing_row(company)
@@ -381,12 +382,28 @@ def configure_company_webhook(company):
     if not account:
         frappe.throw(_("Set the Account Reg. No (Client ID) on {0}'s E-Invoice Config tab first.").format(company))
 
-    account_key = row.get_password("api_key", raise_exception=False)
-    client = QvaliaPartnerClient(
-        account_api_key=account_key,
-        account_reg_no=account,
-    )
     url = listener_url()
+
+    # Registering a webhook is a PARTNER-scoped action (/partner/{p}/account/{a}
+    # /webhook/configure needs the Partner account + `webhook` scope). A company's
+    # own account key can't do it. So this button only works on a site that holds
+    # the partner key in Qvalia Partner Settings. An account-key-only site
+    # registers the webhook in the MODEL portal instead and pastes the signing
+    # key into the Webhook Secret field on this tab.
+    partner_key = get_partner_settings().get_password("api_key", raise_exception=False)
+    if not partner_key:
+        frappe.throw(
+            _(
+                "This site has no partner API key, so it can't register a webhook through the API. "
+                "Register {0}'s webhook in the MODEL portal (Companies > {0} > Webhooks): set the "
+                "Endpoint URL to\n{1}\ntick the event types and Create signing key, Save, then paste "
+                "the signing key the portal shows into the Webhook Secret field on this tab and save. "
+                "(Without a webhook, incoming documents are still polled every 15 minutes.)"
+            ).format(account, url)
+        )
+
+    # Use the PARTNER key (not the company key) for the partner-scoped call.
+    client = QvaliaPartnerClient(account_reg_no=account)
     r = client.configure_account_webhook(account, url, DEFAULT_EVENT_TYPES)
 
     ok = r.status_code in (200, 201, 204)

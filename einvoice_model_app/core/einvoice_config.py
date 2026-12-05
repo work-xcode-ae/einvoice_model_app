@@ -90,18 +90,31 @@ def _fields():
 		dict(
 			fieldname="custom_cfg_webhook_section",
 			fieldtype="Section Break",
-			label="Webhook (filled automatically)",
-			description="Use Configure Webhook (button at the top) to register this company's webhook.",
+			label="Webhook",
+			description=(
+				"For near-instant incoming documents. Register this company's webhook in the "
+				"MODEL portal (Companies &gt; this company &gt; Webhooks): set the Endpoint URL below, "
+				"tick the event types and Create signing key, Save, then paste the signing key Qvalia "
+				"shows into Webhook Secret here and save. Optional — without it, incoming documents are "
+				"still polled every 15 minutes."
+			),
 		),
-		dict(fieldname="custom_einvoice_webhook_url", fieldtype="Data", label="Webhook URL", read_only=1, no_copy=1),
+		dict(
+			fieldname="custom_einvoice_webhook_url",
+			fieldtype="Data",
+			label="Endpoint URL (paste into the portal)",
+			read_only=1,
+			no_copy=1,
+			description="Copy this into the portal's webhook Endpoint URL for this company.",
+		),
 		dict(fieldname="custom_einvoice_webhook_uuid", fieldtype="Data", label="Webhook ID", read_only=1, no_copy=1),
 		dict(fieldname="custom_cfg_webhook_cb", fieldtype="Column Break"),
 		dict(
 			fieldname="custom_einvoice_webhook_secret",
 			fieldtype="Password",
 			label="Webhook Secret",
-			read_only=1,
 			no_copy=1,
+			description="Paste the signing key the portal shows after you save the webhook.",
 		),
 		dict(fieldname="custom_cfg_diag_section", fieldtype="Section Break", label="Diagnostics", collapsible=1),
 		dict(fieldname="custom_einvoice_last_test_status", fieldtype="Data", label="Last Test Status", read_only=1, no_copy=1),
@@ -195,6 +208,28 @@ def sync_company_config(doc, method=None):
 	if (api_key or "") != current_key:
 		row.api_key = api_key or None
 		changed = True
+
+	# Webhook signing secret: when entered on the tab (e.g. pasted from the
+	# MODEL portal's per-company webhook), push it down to the row so the
+	# receiver can verify this company's deliveries.
+	webhook_secret = _get_company_password(doc, "custom_einvoice_webhook_secret")
+	if webhook_secret:
+		if row.get("name") and not row.is_new():
+			current_secret = row.get_password("webhook_secret", raise_exception=False) or ""
+		else:
+			current_secret = ""
+		if webhook_secret != current_secret:
+			row.webhook_secret = webhook_secret
+			changed = True
+
+	# Show the endpoint URL to paste into the portal once the company is set up.
+	if account or api_key or enabled:
+		from einvoice_model_app.countries.ae.providers.qvalia.webhook import listener_url
+
+		url = listener_url()
+		if (row.get("webhook_url") or "") != url:
+			row.webhook_url = url
+			changed = True
 
 	if row.get("auth_type") is None and row.meta.has_field("auth_type"):
 		row.auth_type = "api_key"
