@@ -314,20 +314,34 @@ class QvaliaAdapter(BaseAdapter):
         account_key = self.client.using_account_key
         cred_label = _("API Key on this company's E-Invoice Config tab") if account_key else _("partner API Key on Qvalia Partner Settings")
         ok, message = False, ""
+        diag = []
         try:
+            # For a per-company key, show the token exchange outcome explicitly
+            # so a failure there is distinguishable from a failure on the call.
             if account_key:
-                # List one outgoing invoice: a lightweight, account-scoped GET.
+                import requests as _rq
+
+                token_url = f"{self.client.base_url()}/token/{self.account_reg_no}"
+                tr = _rq.post(token_url, headers={"Authorization": self.client._api_key()}, timeout=30)
+                diag.append(f"POST /token/{self.account_reg_no} -> HTTP {tr.status_code}")
+                if tr.status_code not in (200, 201):
+                    diag.append(f"token body: {(tr.text or '')[:200]}")
                 r = self.client.request(
                     "GET", self._transaction_path("invoices/outgoing"), params={"limit": 1}
                 )
+                diag.append(f"GET invoices/outgoing -> HTTP {r.status_code}")
             else:
                 r = self.client.get_account(self.account_reg_no)
+                diag.append(f"GET account/{self.account_reg_no} -> HTTP {r.status_code}")
 
             if r.status_code in (200, 204):
                 ok = True
                 message = _("Connection OK — Qvalia account {0} is reachable.").format(self.account_reg_no)
             elif r.status_code in (401, 403):
-                message = _("Qvalia rejected the credentials. Check the {0}.").format(cred_label)
+                message = _("Qvalia rejected the credentials (HTTP {0}). Check the {1}.").format(
+                    r.status_code, cred_label
+                )
+                diag.append(f"response body: {(r.text or '')[:300]}")
             elif r.status_code == 404:
                 message = _(
                     "Qvalia account {0} was not found, or API integration is not enabled on it "
@@ -339,9 +353,11 @@ class QvaliaAdapter(BaseAdapter):
             frappe.log_error(frappe.get_traceback(), "Qvalia Verify Error")
             message = str(e)
 
+        detail = message + ("\n\n" + "\n".join(diag) if diag else "")
         self.settings.db_set("last_test_status", "Passed" if ok else "Failed")
         self.settings.db_set("last_test_on", now_datetime())
-        return {"status": "success" if ok else "error", "message": message, "response": message}
+        self.settings.db_set("last_test_response", detail)
+        return {"status": "success" if ok else "error", "message": detail, "response": detail}
 
     # ---------------------------------------------------------- send (phase 1 + 3)
     @staticmethod
