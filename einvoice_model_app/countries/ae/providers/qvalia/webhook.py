@@ -76,6 +76,38 @@ def listener_url():
     return f"{base}/api/method/einvoice_model_app.countries.ae.providers.qvalia.webhook.receive"
 
 
+def _candidate_secrets():
+    """Every signing secret an incoming delivery could be signed with: each
+    enabled company's own per-account webhook secret, plus the partner secret.
+    A delivery is accepted when it verifies against any of them, so partner-level
+    and per-company webhooks both work on the same listener."""
+    secrets = []
+    try:
+        for name in frappe.get_all(
+            "E-Invoice Settings",
+            filters={"enabled": 1, "provider": "Qvalia"},
+            pluck="name",
+        ):
+            s = frappe.get_doc("E-Invoice Settings", name).get_password("webhook_secret", raise_exception=False)
+            if s:
+                secrets.append(s)
+    except Exception:
+        frappe.log_error(frappe.get_traceback(), "Qvalia Webhook Secret Lookup")
+    try:
+        partner = QvaliaPartnerClient().webhook_secret()
+        if partner:
+            secrets.append(partner)
+    except Exception:
+        pass
+    # dedupe, keep order
+    seen, out = set(), []
+    for s in secrets:
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
 # ---------------------------------------------------------------- signature
 def _verify_signature(raw_body, header, secret):
     """True when ``header`` ("t=..,v1=..") is a valid, in-tolerance signature
@@ -230,8 +262,7 @@ def receive(*args, **kwargs):
     signature = headers.get("X-Qvalia-Signature")
     event_id = headers.get("X-Qvalia-Event-Id")
 
-    secret = QvaliaPartnerClient().webhook_secret()
-    if not _verify_signature(raw, signature, secret):
+    if not any(_verify_signature(raw, signature, s) for s in _candidate_secrets()):
         frappe.local.response["http_status_code"] = 401
         return {"status": "error", "message": "invalid signature"}
 
@@ -329,3 +360,71 @@ def configure_webhook():
         "url": url,
         "webhook_id": webhook_id,
     }
+
+
+# ---------------------------------------------------------------- per-company webhook
+@frappe.whitelist()
+def configure_company_webhook(company):
+    """Configure Webhook on a Company's E-Invoice Config tab: register (or
+    replace) THIS company's own webhook with Qvalia, using the company's own
+    API key when it has one. Qvalia returns the signing secret only on the
+    first create; it is captured onto the backing E-Invoice Settings row (and
+    shown, read-only, on the Company tab)."""
+    from einvoice_model_app.core.einvoice_config import get_backing_row
+
+    frappe.has_permission("Company", "write", doc=company, throw=True)
+    row = get_backing_row(company)
+    if not row:
+        frappe.throw(_("Fill the E-Invoice Config tab for {0} and save before configuring its webhook.").format(company))
+
+    account = (row.get("client_id") or "").strip()
+    if not account:
+        frappe.throw(_("Set the Account Reg. No (Client ID) on {0}'s E-Invoice Config tab first.").format(company))
+
+    account_key = row.get_password("api_key", raise_exception=False)
+    client = QvaliaPartnerClient(
+        account_api_key=account_key,
+        account_reg_no=account,
+    )
+    url = listener_url()
+    r = client.configure_account_webhook(account, url, DEFAULT_EVENT_TYPES)
+
+    ok = r.status_code in (200, 201, 204)
+    try:
+        body = r.json() if r.content else {}
+    except ValueError:
+        body = {}
+    data = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
+    signing_secret = data.get("signingSecret")
+    webhook_id = data.get("id")
+
+    if ok:
+        row.webhook_url = url
+        if webhook_id:
+            row.webhook_uuid = webhook_id
+        if signing_secret:
+            row.webhook_secret = signing_secret
+            secret_note = _(" Signing secret captured and stored.")
+        else:
+            secret_note = _(" (No new signing secret returned — the stored one is kept.)")
+        message = _("Webhook registered for {0}. Qvalia will POST this company's events to {1}.{2}").format(
+            account, url, secret_note
+        )
+    else:
+        secret_note = ""
+        message = _("Qvalia rejected the webhook (HTTP {0}): {1}").format(r.status_code, str(body)[:300])
+
+    row.last_test_status = "Passed" if ok else "Failed"
+    row.last_test_on = now_datetime()
+    row.last_test_response = message + (f"\nwebhookId: {webhook_id}" if webhook_id else "")
+    row.flags.ignore_permissions = True
+    row.save()
+
+    # Push the webhook fields back onto the Company tab.
+    company_doc = frappe.get_doc("Company", company)
+    company_doc.flags.ignore_permissions = True
+    from einvoice_model_app.core.einvoice_config import _read_back
+
+    _read_back(company_doc, row)
+
+    return {"status": "success" if ok else "error", "message": message, "http_status": r.status_code, "webhook_id": webhook_id}

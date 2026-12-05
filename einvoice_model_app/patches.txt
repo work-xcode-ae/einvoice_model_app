@@ -5,3 +5,4 @@
 # Patches added in this section will be executed after doctypes are migrated
 einvoice_model_app.patches.remove_oman_custom_fields
 einvoice_model_app.patches.consolidate_einvoice_party_fields
+einvoice_model_app.patches.move_config_to_company

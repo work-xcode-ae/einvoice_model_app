@@ -109,7 +109,16 @@ doc_events = {
             "validate": "einvoice_model_app.core.party_fields.validate_party",
             "on_update": "einvoice_model_app.core.party_fields.sync_party_links",
         }
-        for dt in ("Company", "Customer", "Supplier")
+        for dt in ("Customer", "Supplier")
+    },
+    # Company also carries the E-Invoice Config tab, synced to its backing
+    # E-Invoice Settings row (core/einvoice_config.py).
+    "Company": {
+        "validate": "einvoice_model_app.core.party_fields.validate_party",
+        "on_update": [
+            "einvoice_model_app.core.party_fields.sync_party_links",
+            "einvoice_model_app.core.einvoice_config.sync_company_config",
+        ],
     },
 }
 

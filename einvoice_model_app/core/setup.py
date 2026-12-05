@@ -154,9 +154,11 @@ def move_company_einvoice_settings():
 
 def after_migrate():
 	from einvoice_model_app.core.party_fields import install_party_fields
+	from einvoice_model_app.core.einvoice_config import install_config_fields
 
 	sync_country_fields()
 	install_party_fields()
+	install_config_fields()
 	sync_provider_options()
 
 

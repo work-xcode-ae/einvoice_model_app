@@ -264,7 +264,17 @@ class QvaliaAdapter(BaseAdapter):
     @property
     def client(self):
         if not getattr(self, "_client", None):
-            self._client = QvaliaPartnerClient()
+            # Prefer this company's own Qvalia API key (from its E-Invoice
+            # Config tab); fall back to the partner key when it has none.
+            account_key = None
+            try:
+                account_key = self.settings.get_password("api_key", raise_exception=False)
+            except Exception:
+                account_key = None
+            self._client = QvaliaPartnerClient(
+                account_api_key=account_key,
+                account_reg_no=(self.settings.get("client_id") or "").strip() or None,
+            )
         return self._client
 
     @property
@@ -536,8 +546,18 @@ class QvaliaAdapter(BaseAdapter):
     # row, so the per-row register/subscribe/delete buttons don't apply here.
     def register_webhook(self):
         self._not_supported(
-            _("Per-company webhook registration (use Configure Webhook on Qvalia Partner Settings)")
+            _("Use the Configure Webhook button on the company's E-Invoice Config tab")
         )
+
+    def get_webhook_listener_url(self):
+        """This site's public listener Qvalia posts events to (same for every
+        company). Keeps E-Invoice Settings.webhook_url populated on save."""
+        from einvoice_model_app.countries.ae.providers.qvalia.webhook import listener_url
+
+        try:
+            return listener_url()
+        except Exception:
+            return None
 
     # ---------------------------------------------------------- incoming (phase 4)
     @staticmethod
