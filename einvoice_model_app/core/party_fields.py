@@ -336,8 +336,8 @@ def _current_address(doctype, d):
 		["Dynamic Link", "link_name", "=", d.name],
 		["Address", "disabled", "=", 0],
 	]
-	order = "is_primary_address desc, modified desc"
+	order = "`tabAddress`.is_primary_address desc, `tabAddress`.modified desc"
 	if doctype == "Company":
-		order = "is_your_company_address desc, is_primary_address desc, modified desc"
+		order = "`tabAddress`.is_your_company_address desc, " + order
 	rows = frappe.get_all("Address", filters=filters, fields=["name"], order_by=order, limit=1)
 	return rows[0].name if rows else None
