@@ -270,17 +270,7 @@ def receive(*args, **kwargs):
     signature = headers.get("X-Qvalia-Signature")
     event_id = headers.get("X-Qvalia-Event-Id")
 
-    candidates = _candidate_secrets()
-    if not any(_verify_signature(raw, signature, s) for s in candidates):
-        # Diagnostic (no secret values): the signature header is t + an HMAC
-        # hash, not the secret, so it is safe to record while we validate the
-        # webhook. Lets us tell a missing header / clock skew from a real
-        # key mismatch. Remove once per-company webhooks are proven.
-        frappe.log_error(
-            f"signature rejected\nheader={signature!r}\ncandidates={len(candidates)}\n"
-            f"body_len={len(raw)}\nevent_id={event_id!r}",
-            "Qvalia Webhook Signature Rejected",
-        )
+    if not any(_verify_signature(raw, signature, s) for s in _candidate_secrets()):
         frappe.local.response["http_status_code"] = 401
         return {"status": "error", "message": "invalid signature"}
 
