@@ -351,11 +351,21 @@ def _add(parent, prefix, tag, text=None, **attrs):
 
 
 # ---------------------------------------------------------------- party helpers
+def _legal_number(doc):
+	"""Legal registration (trade licence) number from the E-Invoicing tab.
+	Older builds read a field that never existed, so the TRN always went out."""
+	return (doc.get("custom_trade_license_number") or doc.get("custom_legal_registration_number") or "").strip()
+
+
 def party_from_company(company_name, profile, address_name=None, endpoint_id=None):
 	"""PartyInfo for our own company (seller on a sales invoice)."""
 	company = frappe.get_doc("Company", company_name)
+	# The Company's E-Invoicing tab is the source; the invoice's company
+	# address and E-Invoice Settings' participant ID are fallbacks.
+	address_name = address_name or company.get("custom_einvoice_address")
 	address = frappe.get_doc("Address", address_name) if address_name else None
 	tax_id = company.get("tax_id")
+	endpoint_id = company.get("custom_peppol_id") or endpoint_id
 	if endpoint_id:
 		endpoint_id, scheme = profile.endpoint(endpoint_id)
 	else:
@@ -367,7 +377,7 @@ def party_from_company(company_name, profile, address_name=None, endpoint_id=Non
 		# Seller legal registration identifier (IBT-030), required by PINT-AE
 		# ibr-150-ae when the endpoint scheme is 0235. Prefer the legal
 		# registration (trade licence) number; fall back to the TRN.
-		"legal_id": company.get("custom_legal_registration_number") or tax_id,
+		"legal_id": _legal_number(company) or tax_id,
 		# BTAE-15 registration-identifier type (TL/EID/PAS/CD); default to TL.
 		"legal_id_scheme": (getattr(profile, "legal_registration_types", {}) or {}).get(
 			company.get("custom_legal_registration_identifier_type")
@@ -377,8 +387,8 @@ def party_from_company(company_name, profile, address_name=None, endpoint_id=Non
 		"endpoint_id": endpoint_id,
 		"endpoint_scheme": scheme,
 		"address": address,
-		"email": company.get("email"),
-		"phone": company.get("phone_no"),
+		"email": company.get("custom_einv_email") or company.get("email") or (address and address.get("email_id")),
+		"phone": company.get("custom_einv_phone") or company.get("phone_no") or (address and address.get("phone")),
 	}
 
 
@@ -386,6 +396,7 @@ def party_from_customer(customer_name, profile, address_name=None, endpoint_id=N
 	"""PartyInfo for the buyer (Customer) or, on a purchase, the Supplier."""
 	doctype = "Customer" if frappe.db.exists("Customer", customer_name) else "Supplier"
 	party = frappe.get_doc(doctype, customer_name)
+	address_name = address_name or party.get("custom_einvoice_address")
 	address = frappe.get_doc("Address", address_name) if address_name else None
 	tax_id = party.get("tax_id")
 	stored = party.get("custom_peppol_id")
@@ -397,7 +408,7 @@ def party_from_customer(customer_name, profile, address_name=None, endpoint_id=N
 		# Buyer legal registration identifier (IBT-047), required by PINT-AE
 		# ibr-149-ae when the endpoint scheme is 0235. Use the party's legal
 		# registration number when present, else the TRN.
-		"legal_id": party.get("custom_legal_registration_number") or tax_id,
+		"legal_id": _legal_number(party) or tax_id,
 		# BTAE-16 registration-identifier type (TL/EID/PAS/CD); default to TL.
 		"legal_id_scheme": (getattr(profile, "legal_registration_types", {}) or {}).get(
 			party.get("custom_legal_registration_identifier_type")
@@ -408,8 +419,8 @@ def party_from_customer(customer_name, profile, address_name=None, endpoint_id=N
 		"endpoint_id": endpoint_id,
 		"endpoint_scheme": scheme,
 		"address": address,
-		"email": party.get("email_id"),
-		"phone": party.get("mobile_no"),
+		"email": party.get("custom_einv_email") or (address and address.get("email_id")) or party.get("email_id"),
+		"phone": party.get("custom_einv_phone") or (address and address.get("phone")) or party.get("mobile_no"),
 	}
 
 

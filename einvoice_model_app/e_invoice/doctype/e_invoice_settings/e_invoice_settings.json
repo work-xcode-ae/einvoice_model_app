@@ -129,7 +129,7 @@
    "fieldtype": "Column Break"
   },
   {
-   "description": "e.g. 0235:100xxxxxxxxxxx",
+   "description": "Taken from Company > E-Invoicing > Peppol ID when that is set (kept in step on Company save). e.g. 0235:100xxxxxxx",
    "fieldname": "participant_id",
    "fieldtype": "Data",
    "label": "Participant ID (Peppol)"
