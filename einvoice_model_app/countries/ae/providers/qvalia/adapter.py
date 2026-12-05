@@ -264,7 +264,17 @@ class QvaliaAdapter(BaseAdapter):
     @property
     def client(self):
         if not getattr(self, "_client", None):
-            self._client = QvaliaPartnerClient()
+            # Prefer this company's own Qvalia API key (from its E-Invoice
+            # Config tab); fall back to the partner key when it has none.
+            account_key = None
+            try:
+                account_key = self.settings.get_password("api_key", raise_exception=False)
+            except Exception:
+                account_key = None
+            self._client = QvaliaPartnerClient(
+                account_api_key=account_key,
+                account_reg_no=(self.settings.get("client_id") or "").strip() or None,
+            )
         return self._client
 
     @property
@@ -279,8 +289,19 @@ class QvaliaAdapter(BaseAdapter):
         return acct
 
     def _transaction_path(self, suffix):
-        """/partner/{partnerRegNo}/transaction/{accountRegNo}/<suffix>"""
-        return f"/partner/{self.client.partner_reg_no}/transaction/{self.account_reg_no}/{suffix.lstrip('/')}"
+        """Transaction API path for this company's account.
+
+        - Partner key (single-key sites): go through the partner proxy at
+          ``/partner/{partnerRegNo}/transaction/{accountRegNo}/<suffix>`` —
+          partner-scoped auth.
+        - Per-company key: hit the bare Transaction API at
+          ``/transaction/{accountRegNo}/<suffix>``. An account-scoped key is
+          NOT accepted on the partner proxy path (401 E_UNAUTHORIZED_CLIENT);
+          it is valid only on the bare path. Confirmed against Qvalia."""
+        suffix = suffix.lstrip("/")
+        if self.client.using_account_key:
+            return f"/transaction/{self.account_reg_no}/{suffix}"
+        return f"/partner/{self.client.partner_reg_no}/transaction/{self.account_reg_no}/{suffix}"
 
     # ---------------------------------------------------------- auth
     def get_base_url(self):
@@ -293,20 +314,40 @@ class QvaliaAdapter(BaseAdapter):
         return self.client.fetch_token()
 
     def verify_auth(self):
-        """"Test Auth" button: confirm the partner credentials work and that
-        this company's Qvalia account is reachable over the API."""
+        """"Test Connection" button: confirm the credentials reach this
+        company's Qvalia account.
+
+        A per-company API key is account-scoped and valid only on the bare
+        Transaction API path (/transaction/{accountRegNo}/...), which is what
+        ``_transaction_path`` resolves to when a company key is in use. So probe
+        the outgoing-invoices endpoint the key actually sends through; for the
+        partner key (single-key sites) probe the account-management endpoint."""
+        account_key = self.client.using_account_key
+        cred_label = _("API Key on this company's E-Invoice Config tab") if account_key else _("partner API Key on Qvalia Partner Settings")
         ok, message = False, ""
+        diag = []
         try:
-            r = self.client.get_account(self.account_reg_no)
-            if r.status_code == 200:
+            if account_key:
+                r = self.client.request(
+                    "GET", self._transaction_path("invoices/outgoing"), params={"limit": 1}
+                )
+                diag.append(f"GET transaction/{self.account_reg_no}/invoices/outgoing -> HTTP {r.status_code}")
+            else:
+                r = self.client.get_account(self.account_reg_no)
+                diag.append(f"GET account/{self.account_reg_no} -> HTTP {r.status_code}")
+
+            if r.status_code in (200, 204):
                 ok = True
                 message = _("Connection OK — Qvalia account {0} is reachable.").format(self.account_reg_no)
             elif r.status_code in (401, 403):
-                message = _("Qvalia rejected the partner credentials. Check Qvalia Partner Settings.")
+                message = _("Qvalia rejected the credentials (HTTP {0}). Check the {1}.").format(
+                    r.status_code, cred_label
+                )
+                diag.append(f"response body: {(r.text or '')[:300]}")
             elif r.status_code == 404:
                 message = _(
                     "Qvalia account {0} was not found, or API integration is not enabled on it "
-                    "(appFeatures.apiIntegration)."
+                    "(appFeatures.apiIntegration in the portal)."
                 ).format(self.account_reg_no)
             else:
                 message = _("Unexpected response HTTP {0}: {1}").format(r.status_code, (r.text or "")[:300])
@@ -314,9 +355,11 @@ class QvaliaAdapter(BaseAdapter):
             frappe.log_error(frappe.get_traceback(), "Qvalia Verify Error")
             message = str(e)
 
+        detail = message + ("\n\n" + "\n".join(diag) if diag else "")
         self.settings.db_set("last_test_status", "Passed" if ok else "Failed")
         self.settings.db_set("last_test_on", now_datetime())
-        return {"status": "success" if ok else "error", "message": message, "response": message}
+        self.settings.db_set("last_test_response", detail)
+        return {"status": "success" if ok else "error", "message": detail, "response": detail}
 
     # ---------------------------------------------------------- send (phase 1 + 3)
     @staticmethod
@@ -536,8 +579,18 @@ class QvaliaAdapter(BaseAdapter):
     # row, so the per-row register/subscribe/delete buttons don't apply here.
     def register_webhook(self):
         self._not_supported(
-            _("Per-company webhook registration (use Configure Webhook on Qvalia Partner Settings)")
+            _("Use the Configure Webhook button on the company's E-Invoice Config tab")
         )
+
+    def get_webhook_listener_url(self):
+        """This site's public listener Qvalia posts events to (same for every
+        company). Keeps E-Invoice Settings.webhook_url populated on save."""
+        from einvoice_model_app.countries.ae.providers.qvalia.webhook import listener_url
+
+        try:
+            return listener_url()
+        except Exception:
+            return None
 
     # ---------------------------------------------------------- incoming (phase 4)
     @staticmethod

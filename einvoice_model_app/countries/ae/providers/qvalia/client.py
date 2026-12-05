@@ -31,10 +31,31 @@ def get_partner_settings():
     return frappe.get_single(PARTNER_SETTINGS)
 
 
+def _extract_token(body):
+    """Pull a JWT out of a /token response, tolerating a few field names."""
+    if not isinstance(body, dict):
+        return None
+    for container in (body, body.get("data") if isinstance(body.get("data"), dict) else {}):
+        for key in ("token", "jwt", "access_token", "accessToken", "accessTokenJwt", "id_token"):
+            value = container.get(key)
+            if value:
+                return value
+    return None
+
+
 class QvaliaPartnerClient:
-    def __init__(self, settings=None):
-        # ``settings`` is the Qvalia Partner Settings single doc.
+    def __init__(self, settings=None, account_api_key=None, account_reg_no=None):
+        # ``settings`` is the Qvalia Partner Settings single doc (partner reg
+        # no, base URL, auth mode, and the partner API key used as a fallback).
+        #
+        # ``account_api_key`` is one company's own Qvalia API key. When given,
+        # it is used for authentication instead of the partner key, so a site
+        # that only holds Company A's key can act for Company A alone. When it
+        # is None, the partner key is used (the original single-key behaviour).
+        # ``account_reg_no`` only scopes the JWT cache / token endpoint.
         self.settings = settings or get_partner_settings()
+        self.account_api_key = (account_api_key or "").strip() or None
+        self.account_reg_no = (account_reg_no or "").strip() or None
 
     # ---------------------------------------------------------- config
     @property
@@ -51,15 +72,32 @@ class QvaliaPartnerClient:
         return url.rstrip("/")
 
     def _api_key(self):
+        # A company's own key wins; otherwise fall back to the partner key.
+        if self.account_api_key:
+            return self.account_api_key
         key = self.settings.get_password("api_key", raise_exception=False)
         if not key:
-            frappe.throw(_("Set the API Key on Qvalia Partner Settings."))
+            frappe.throw(
+                _(
+                    "No API key to authenticate with. Set this company's API Key on its "
+                    "E-Invoice Config tab, or the partner API Key on Qvalia Partner Settings."
+                )
+            )
         return key
+
+    @property
+    def using_account_key(self):
+        return bool(self.account_api_key)
 
     # ---------------------------------------------------------- auth
     def auth_headers(self, extra=None):
+        # A per-company (account) key is accepted RAW in the Authorization
+        # header on the bare Transaction API path (/transaction/{accountRegNo}/
+        # ...) — confirmed against Qvalia. It is NOT valid on the partner-
+        # prefixed proxy path, which is partner-scoped. The partner key follows
+        # its configured mode (raw API key, or JWT via POST /token/{partnerRegNo}).
         mode = self.settings.auth_mode or "API Key"
-        if mode == "JWT":
+        if not self.using_account_key and mode == "JWT":
             headers = {"Authorization": f"Bearer {self.get_valid_token()}"}
         else:
             headers = {"Authorization": self._api_key()}
@@ -68,27 +106,33 @@ class QvaliaPartnerClient:
         return headers
 
     def _token_cache_key(self):
-        return f"qvalia_token:{self.partner_reg_no}"
+        scope = self.account_reg_no or self.partner_reg_no
+        return f"qvalia_token:{self.partner_reg_no}:{scope}"
 
     def get_valid_token(self):
         token = frappe.cache().get_value(self._token_cache_key())
         return token or self.fetch_token()
 
     def fetch_token(self):
-        """Exchange the API key for a JWT via POST /token/{partnerRegNo}.
+        """Exchange the API key for a short-lived JWT via POST /token/{scope}.
 
-        The token field name in the response still needs to be confirmed
-        against the Qvalia Authentication API spec; a few likely shapes are
-        accepted below. Only used when auth_mode is "JWT".
+        ``scope`` is the accountRegNo for a per-company key, else the partner
+        reg no. The key is sent raw in the Authorization header for the
+        exchange; the returned token is then used as ``Bearer <token>``.
         """
-        url = f"{self.base_url()}/token/{self.partner_reg_no}"
+        scope = self.account_reg_no or self.partner_reg_no
+        url = f"{self.base_url()}/token/{scope}"
         r = requests.post(url, headers={"Authorization": self._api_key()}, timeout=TIMEOUT)
+        if r.status_code in (401, 403):
+            frappe.throw(_("Qvalia rejected the key when exchanging it for a token (HTTP {0}).").format(r.status_code))
         r.raise_for_status()
-        body = r.json() if r.content else {}
-        data = body.get("data") if isinstance(body.get("data"), dict) else {}
-        token = body.get("token") or body.get("jwt") or data.get("token") or data.get("jwt")
+        try:
+            body = r.json() if r.content else {}
+        except ValueError:
+            body = {}
+        token = _extract_token(body) or (r.text.strip() if r.text and not r.text.lstrip().startswith("{") else None)
         if not token:
-            frappe.throw(_("Qvalia /token did not return a token: {0}").format(str(body)[:300]))
+            frappe.throw(_("Qvalia /token did not return a recognisable token: {0}").format(str(body)[:300]))
         frappe.cache().set_value(self._token_cache_key(), token, expires_in_sec=TOKEN_TTL_SEC)
         return token
 
@@ -138,3 +182,37 @@ class QvaliaPartnerClient:
     def webhook_secret(self):
         """The shared secret Qvalia signs webhook bodies with (X-Qvalia-Signature)."""
         return self.settings.get_password("webhook_secret", raise_exception=False)
+
+    # ---------------------------------------------------------- webhook (per-account)
+    def configure_account_webhook(self, account_reg_no, url, types):
+        """Register / replace one child account's own webhook subscription.
+
+        Scoped to a single account, so each company can have its own webhook
+        URL and signing secret, independent of the partner webhook and of the
+        other companies. The response's data.signingSecret is returned only on
+        the creating call (read it back via account_webhook_secret otherwise)."""
+        body = {"url": url, "types": list(types)}
+        return self.request(
+            "PUT",
+            f"/partner/{self.partner_reg_no}/account/{account_reg_no}/webhook/configure",
+            json=body,
+            headers={"Content-Type": "application/json"},
+        )
+
+    def get_account_webhook(self, account_reg_no):
+        return self.request(
+            "GET", f"/partner/{self.partner_reg_no}/account/{account_reg_no}/webhook"
+        )
+
+    def rotate_account_webhook_secret(self, account_reg_no, webhook_id):
+        return self.request(
+            "POST",
+            f"/partner/{self.partner_reg_no}/account/{account_reg_no}/webhook/{webhook_id}/secret",
+        )
+
+    def get_account_webhook_event(self, account_reg_no, event_id):
+        """Refetch a single missed delivery (Qvalia keeps events ~30 days)."""
+        return self.request(
+            "GET",
+            f"/partner/{self.partner_reg_no}/account/{account_reg_no}/webhook/{event_id}",
+        )
