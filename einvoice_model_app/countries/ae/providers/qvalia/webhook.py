@@ -99,9 +99,17 @@ def _candidate_secrets():
             secrets.append(partner)
     except Exception:
         pass
+    # Some providers sign with the secret shown minus a display prefix
+    # (e.g. "whsec_"). Accept both the stored value and the prefix-stripped
+    # form, so either convention verifies.
+    expanded = []
+    for s in secrets:
+        expanded.append(s)
+        if s.startswith("whsec_"):
+            expanded.append(s[len("whsec_"):])
     # dedupe, keep order
     seen, out = set(), []
-    for s in secrets:
+    for s in expanded:
         if s not in seen:
             seen.add(s)
             out.append(s)
@@ -262,7 +270,17 @@ def receive(*args, **kwargs):
     signature = headers.get("X-Qvalia-Signature")
     event_id = headers.get("X-Qvalia-Event-Id")
 
-    if not any(_verify_signature(raw, signature, s) for s in _candidate_secrets()):
+    candidates = _candidate_secrets()
+    if not any(_verify_signature(raw, signature, s) for s in candidates):
+        # Diagnostic (no secret values): the signature header is t + an HMAC
+        # hash, not the secret, so it is safe to record while we validate the
+        # webhook. Lets us tell a missing header / clock skew from a real
+        # key mismatch. Remove once per-company webhooks are proven.
+        frappe.log_error(
+            f"signature rejected\nheader={signature!r}\ncandidates={len(candidates)}\n"
+            f"body_len={len(raw)}\nevent_id={event_id!r}",
+            "Qvalia Webhook Signature Rejected",
+        )
         frappe.local.response["http_status_code"] = 401
         return {"status": "error", "message": "invalid signature"}
 
