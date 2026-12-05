@@ -31,6 +31,18 @@ def get_partner_settings():
     return frappe.get_single(PARTNER_SETTINGS)
 
 
+def _extract_token(body):
+    """Pull a JWT out of a /token response, tolerating a few field names."""
+    if not isinstance(body, dict):
+        return None
+    for container in (body, body.get("data") if isinstance(body.get("data"), dict) else {}):
+        for key in ("token", "jwt", "access_token", "accessToken", "accessTokenJwt", "id_token"):
+            value = container.get(key)
+            if value:
+                return value
+    return None
+
+
 class QvaliaPartnerClient:
     def __init__(self, settings=None, account_api_key=None, account_reg_no=None):
         # ``settings`` is the Qvalia Partner Settings single doc (partner reg
@@ -79,8 +91,12 @@ class QvaliaPartnerClient:
 
     # ---------------------------------------------------------- auth
     def auth_headers(self, extra=None):
+        # A per-company (account) key is not accepted raw in the Authorization
+        # header; it must first be exchanged for a short-lived JWT via
+        # POST /token/{accountRegNo}. The partner key still works raw (its mode
+        # is taken from Qvalia Partner Settings).
         mode = self.settings.auth_mode or "API Key"
-        if mode == "JWT":
+        if self.using_account_key or mode == "JWT":
             headers = {"Authorization": f"Bearer {self.get_valid_token()}"}
         else:
             headers = {"Authorization": self._api_key()}
@@ -97,22 +113,25 @@ class QvaliaPartnerClient:
         return token or self.fetch_token()
 
     def fetch_token(self):
-        """Exchange the API key for a JWT via POST /token/{partnerRegNo}.
+        """Exchange the API key for a short-lived JWT via POST /token/{scope}.
 
-        The token field name in the response still needs to be confirmed
-        against the Qvalia Authentication API spec; a few likely shapes are
-        accepted below. Only used when auth_mode is "JWT". With a per-account
-        key the token is scoped to that account (POST /token/{accountRegNo}).
+        ``scope`` is the accountRegNo for a per-company key, else the partner
+        reg no. The key is sent raw in the Authorization header for the
+        exchange; the returned token is then used as ``Bearer <token>``.
         """
         scope = self.account_reg_no or self.partner_reg_no
         url = f"{self.base_url()}/token/{scope}"
         r = requests.post(url, headers={"Authorization": self._api_key()}, timeout=TIMEOUT)
+        if r.status_code in (401, 403):
+            frappe.throw(_("Qvalia rejected the key when exchanging it for a token (HTTP {0}).").format(r.status_code))
         r.raise_for_status()
-        body = r.json() if r.content else {}
-        data = body.get("data") if isinstance(body.get("data"), dict) else {}
-        token = body.get("token") or body.get("jwt") or data.get("token") or data.get("jwt")
+        try:
+            body = r.json() if r.content else {}
+        except ValueError:
+            body = {}
+        token = _extract_token(body) or (r.text.strip() if r.text and not r.text.lstrip().startswith("{") else None)
         if not token:
-            frappe.throw(_("Qvalia /token did not return a token: {0}").format(str(body)[:300]))
+            frappe.throw(_("Qvalia /token did not return a recognisable token: {0}").format(str(body)[:300]))
         frappe.cache().set_value(self._token_cache_key(), token, expires_in_sec=TOKEN_TTL_SEC)
         return token
 
