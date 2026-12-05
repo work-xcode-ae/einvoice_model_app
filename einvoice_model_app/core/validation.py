@@ -61,23 +61,29 @@ def get_address_required_fields():
         ("phone", _("Phone")),
     ]
 
+def _einvoice_address(doctype, name):
+    from einvoice_model_app.core.party_fields import get_einvoice_address
+
+    return get_einvoice_address(doctype, name)
+
+
 def validate_party_address(doc):
     """Customer (Sales) / Supplier (Purchase) address must have every field
     e-invoicing needs. Lists all missing fields in one message."""
     if doc.doctype == "Sales Invoice":
         party_type, party = "Customer", doc.customer
-        address_name = doc.get("customer_address") or frappe.db.get_value(
+        address_name = doc.get("customer_address") or _einvoice_address("Customer", party) or frappe.db.get_value(
             "Customer", party, "customer_primary_address"
         )
     else:
         party_type, party = "Supplier", doc.supplier
-        address_name = doc.get("supplier_address") or frappe.db.get_value(
+        address_name = doc.get("supplier_address") or _einvoice_address("Supplier", party) or frappe.db.get_value(
             "Supplier", party, "supplier_primary_address"
         )
 
     if not address_name:
         frappe.throw(
-            _("No address found for {0} <b>{1}</b>. Please add an address and select it on the invoice.").format(
+            _("No address found for {0} <b>{1}</b>. Fill the address on the {0}'s <b>E-Invoicing</b> tab and save it.").format(
                 party_type, party
             ),
             title=_("Address Required"),
@@ -94,8 +100,8 @@ def validate_party_address(doc):
 
     if missing:
         frappe.throw(
-            _("Please fill these fields in {0} Address <b>{1}</b>:<br><br>• {2}").format(
-                party_type, address.name, "<br>• ".join(missing)
+            _("Please fill these fields on the <b>E-Invoicing</b> tab of {0} <b>{1}</b> (address {2}):<br><br>• {3}").format(
+                party_type, party, address.name, "<br>• ".join(missing)
             ),
             title=_("Address Details Missing"),
         )

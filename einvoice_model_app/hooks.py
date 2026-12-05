@@ -76,7 +76,9 @@ doctype_js = {
     ],
     "E-Invoice Settings": "public/js/e_invoice_settings.js",
     "Qvalia Partner Settings": "public/js/qvalia_partner_settings.js",
-    "Company": "public/js/company.js",
+    "Company": ["public/js/company.js", "public/js/party_einvoice.js"],
+    "Customer": "public/js/party_einvoice.js",
+    "Supplier": "public/js/party_einvoice.js",
     "E-Invoice Incoming Invoice": "public/js/incoming_invoice.js",
 }
 doctype_list_js = {
@@ -99,6 +101,15 @@ doc_events = {
         "on_submit": "einvoice_model_app.core.send_purchase.generate_and_send_einvoice",
         "before_submit": "einvoice_model_app.core.validation.validate_accredited_service_provider",
         "before_cancel": "einvoice_model_app.core.validation.block_cancel_if_reported",
+    },
+    # One "E-Invoicing" tab per party: keep TRN/Tax ID and Peppol ID in step,
+    # and create/update the one linked Address from the tab (core/party_fields.py).
+    **{
+        dt: {
+            "validate": "einvoice_model_app.core.party_fields.validate_party",
+            "on_update": "einvoice_model_app.core.party_fields.sync_party_address",
+        }
+        for dt in ("Company", "Customer", "Supplier")
     },
 }
 
