@@ -289,8 +289,19 @@ class QvaliaAdapter(BaseAdapter):
         return acct
 
     def _transaction_path(self, suffix):
-        """/partner/{partnerRegNo}/transaction/{accountRegNo}/<suffix>"""
-        return f"/partner/{self.client.partner_reg_no}/transaction/{self.account_reg_no}/{suffix.lstrip('/')}"
+        """Transaction API path for this company's account.
+
+        - Partner key (single-key sites): go through the partner proxy at
+          ``/partner/{partnerRegNo}/transaction/{accountRegNo}/<suffix>`` —
+          partner-scoped auth.
+        - Per-company key: hit the bare Transaction API at
+          ``/transaction/{accountRegNo}/<suffix>``. An account-scoped key is
+          NOT accepted on the partner proxy path (401 E_UNAUTHORIZED_CLIENT);
+          it is valid only on the bare path. Confirmed against Qvalia."""
+        suffix = suffix.lstrip("/")
+        if self.client.using_account_key:
+            return f"/transaction/{self.account_reg_no}/{suffix}"
+        return f"/partner/{self.client.partner_reg_no}/transaction/{self.account_reg_no}/{suffix}"
 
     # ---------------------------------------------------------- auth
     def get_base_url(self):
@@ -306,89 +317,21 @@ class QvaliaAdapter(BaseAdapter):
         """"Test Connection" button: confirm the credentials reach this
         company's Qvalia account.
 
-        A per-company API key is scoped to that account's transaction (and
-        webhook) endpoints, and is usually NOT allowed on the partner's
-        account-management endpoint. So probe the transaction endpoint the key
-        is actually used for; fall back to the account-management endpoint only
-        when the partner key is in use."""
+        A per-company API key is account-scoped and valid only on the bare
+        Transaction API path (/transaction/{accountRegNo}/...), which is what
+        ``_transaction_path`` resolves to when a company key is in use. So probe
+        the outgoing-invoices endpoint the key actually sends through; for the
+        partner key (single-key sites) probe the account-management endpoint."""
         account_key = self.client.using_account_key
         cred_label = _("API Key on this company's E-Invoice Config tab") if account_key else _("partner API Key on Qvalia Partner Settings")
         ok, message = False, ""
         diag = []
         try:
-            # For a per-company key, run a one-shot probe matrix so we can see
-            # EXACTLY which path + auth Qvalia accepts for an account-scoped key.
-            # A per-company key is account-scoped, so it may not be allowed on the
-            # partner-prefixed proxy path (/partner/{p}/transaction/{a}/...) at
-            # all; the bare Transaction API path (/transaction/{a}/...) may be the
-            # one it's authorised for. We don't print the token or the key.
             if account_key:
-                import requests as _rq
-                from .client import _extract_token
-
-                base = self.client.base_url()
-                raw_key = self.client._api_key()
-
-                # 1) Token exchange: reveal the response SHAPE (not the value).
-                tr = _rq.post(
-                    f"{base}/token/{self.account_reg_no}",
-                    headers={"Authorization": raw_key},
-                    timeout=30,
+                r = self.client.request(
+                    "GET", self._transaction_path("invoices/outgoing"), params={"limit": 1}
                 )
-                diag.append(f"POST /token/{self.account_reg_no} -> HTTP {tr.status_code}")
-                token = None
-                try:
-                    tbody = tr.json() if tr.content else {}
-                except ValueError:
-                    tbody = {}
-                if isinstance(tbody, dict):
-                    diag.append("  token resp keys: " + ",".join(tbody.keys()))
-                    d = tbody.get("data")
-                    if isinstance(d, dict):
-                        diag.append("  token data keys: " + ",".join(d.keys()))
-                    elif d is not None:
-                        diag.append(f"  token data type: {type(d).__name__}")
-                    token = _extract_token(tbody)
-                if not token and tr.text and not tr.text.lstrip().startswith("{"):
-                    token = tr.text.strip()
-                if token:
-                    parts = str(token).count(".") + 1
-                    diag.append(f"  extracted token: len={len(str(token))}, dot-parts={parts}")
-                else:
-                    diag.append("  extracted token: NONE")
-
-                bearer = {"Authorization": f"Bearer {token}"} if token else None
-                rawh = {"Authorization": raw_key}
-                partner_path = f"{base}/partner/{self.client.partner_reg_no}/transaction/{self.account_reg_no}/invoices/outgoing"
-                bare_path = f"{base}/transaction/{self.account_reg_no}/invoices/outgoing"
-
-                # 2) Probe matrix: {partner-prefixed, bare} x {Bearer, raw key}.
-                probes = []
-                if bearer:
-                    probes.append(("A partner+Bearer", partner_path, bearer))
-                probes.append(("B partner+raw", partner_path, rawh))
-                if bearer:
-                    probes.append(("C bare+Bearer", bare_path, bearer))
-                probes.append(("D bare+raw", bare_path, rawh))
-
-                r = None
-                for label, url, hdrs in probes:
-                    try:
-                        pr = _rq.get(url, headers=hdrs, params={"limit": 1}, timeout=30)
-                    except Exception as pe:
-                        diag.append(f"{label} -> ERROR {pe}")
-                        continue
-                    note = ""
-                    if pr.status_code not in (200, 204):
-                        note = " " + (pr.text or "")[:120].replace("\n", " ")
-                    diag.append(f"{label} -> HTTP {pr.status_code}{note}")
-                    if pr.status_code in (200, 204) and r is None:
-                        r = pr
-                        diag.append(f"  >> WORKING COMBO: {label}")
-                if r is None:
-                    # none worked; keep the partner+Bearer (or first) result for
-                    # the headline status line
-                    r = _rq.get(partner_path, headers=bearer or rawh, params={"limit": 1}, timeout=30)
+                diag.append(f"GET transaction/{self.account_reg_no}/invoices/outgoing -> HTTP {r.status_code}")
             else:
                 r = self.client.get_account(self.account_reg_no)
                 diag.append(f"GET account/{self.account_reg_no} -> HTTP {r.status_code}")

@@ -91,12 +91,13 @@ class QvaliaPartnerClient:
 
     # ---------------------------------------------------------- auth
     def auth_headers(self, extra=None):
-        # A per-company (account) key is not accepted raw in the Authorization
-        # header; it must first be exchanged for a short-lived JWT via
-        # POST /token/{accountRegNo}. The partner key still works raw (its mode
-        # is taken from Qvalia Partner Settings).
+        # A per-company (account) key is accepted RAW in the Authorization
+        # header on the bare Transaction API path (/transaction/{accountRegNo}/
+        # ...) — confirmed against Qvalia. It is NOT valid on the partner-
+        # prefixed proxy path, which is partner-scoped. The partner key follows
+        # its configured mode (raw API key, or JWT via POST /token/{partnerRegNo}).
         mode = self.settings.auth_mode or "API Key"
-        if self.using_account_key or mode == "JWT":
+        if not self.using_account_key and mode == "JWT":
             headers = {"Authorization": f"Bearer {self.get_valid_token()}"}
         else:
             headers = {"Authorization": self._api_key()}
