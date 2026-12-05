@@ -115,6 +115,16 @@ def _fields(doctype):
 			no_copy=1,
 			description="Created and kept up to date from the fields on this tab.",
 		),
+		dict(
+			fieldname="custom_einvoice_contact",
+			fieldtype="Link",
+			label="Linked Contact",
+			options="Contact",
+			read_only=1,
+			no_copy=1,
+			depends_on="eval:!doc.custom_is_b2c_customer",
+			description="Created from the email and phone on this tab.",
+		),
 	]
 	return f
 
@@ -195,14 +205,20 @@ def _has_address_values(doc):
 	)
 
 
-def sync_party_address(doc, method=None):
-	"""on_update: create or update the one linked Address from the tab."""
+def sync_party_links(doc, method=None):
+	"""on_update: create or update the one linked Address and Contact from
+	the tab, and (Company) push the Peppol ID to E-Invoice Settings."""
 	if not doc.meta.has_field("custom_einvoice_address") or getattr(doc.flags, "skip_einvoice_address_sync", False):
 		return
 
 	if doc.doctype == "Company":
 		_sync_company_peppol(doc)
 
+	_sync_party_address(doc)
+	_sync_party_contact(doc)
+
+
+def _sync_party_address(doc):
 	if not (doc.get("custom_einv_address_line1") and doc.get("custom_einv_city")):
 		return  # Address needs at least line 1 + city; nothing to sync yet.
 
@@ -251,6 +267,66 @@ def sync_party_address(doc, method=None):
 			doc.db_set("primary_address", get_address_display(address.as_dict()), update_modified=False)
 
 
+def _sync_party_contact(doc):
+	"""Create / update one Contact from the tab's email and phone. A B2C
+	customer (no Peppol ID) needs no contact. Companies have no primary-contact
+	field, so the Contact is linked but not set as primary there."""
+	email = (doc.get("custom_einv_email") or "").strip()
+	phone = (doc.get("custom_einv_phone") or "").strip()
+	if doc.get("custom_is_b2c_customer") or not (email or phone):
+		return
+
+	name = doc.get("custom_einvoice_contact")
+	if name and frappe.db.exists("Contact", name):
+		contact = frappe.get_doc("Contact", name)
+	else:
+		contact = frappe.new_doc("Contact")
+		contact.first_name = doc.name
+
+	changed = contact.is_new()
+
+	def _set_primary(table, field, value):
+		nonlocal changed
+		if not value:
+			return
+		rows = contact.get(table)
+		current = next((r for r in rows if r.get(field) == value), None)
+		if current is None:
+			contact.append(table, {field: value})
+			current = contact.get(table)[-1]
+			changed = True
+		flag = {"email_ids": "is_primary", "phone_nos": "is_primary_phone"}[table]
+		for r in rows:
+			want = 1 if r is current else 0
+			if r.get(flag) != want:
+				r.set(flag, want)
+				changed = True
+		if table == "phone_nos" and not current.get("is_primary_mobile_no"):
+			for r in rows:
+				r.is_primary_mobile_no = 1 if r is current else 0
+			changed = True
+
+	_set_primary("email_ids", "email_id", email)
+	_set_primary("phone_nos", "phone", phone)
+
+	if not any(l.link_doctype == doc.doctype and l.link_name == doc.name for l in contact.links):
+		contact.append("links", {"link_doctype": doc.doctype, "link_name": doc.name})
+		changed = True
+
+	if changed:
+		contact.flags.ignore_permissions = True
+		contact.save()
+
+	if doc.get("custom_einvoice_contact") != contact.name:
+		doc.db_set("custom_einvoice_contact", contact.name, update_modified=False)
+	primary_field = {"Customer": "customer_primary_contact", "Supplier": "supplier_primary_contact"}.get(doc.doctype)
+	if primary_field and doc.meta.has_field(primary_field) and not doc.get(primary_field):
+		doc.db_set(primary_field, contact.name, update_modified=False)
+		for disp, src in (("mobile_no", "phone_nos"), ("email_id", "email_ids")):
+			if doc.meta.has_field(disp):
+				doc.db_set(disp, phone if src == "phone_nos" else email, update_modified=False)
+
+
 def _sync_company_peppol(doc):
 	"""The Company's Peppol ID is the source; keep E-Invoice Settings rows in step."""
 	peppol = (doc.get("custom_peppol_id") or "").strip()
@@ -288,10 +364,10 @@ def backfill_party_fields():
 	for doctype in PARTY_DOCTYPES:
 		extra = {
 			"Company": ["email", "phone_no"],
-			"Customer": ["customer_primary_address", "email_id", "mobile_no"],
-			"Supplier": ["supplier_primary_address", "email_id", "mobile_no"],
+			"Customer": ["customer_primary_address", "customer_primary_contact", "email_id", "mobile_no"],
+			"Supplier": ["supplier_primary_address", "supplier_primary_contact", "email_id", "mobile_no"],
 		}[doctype]
-		cols = ["name", "tax_id", "custom_einvoice_trn", "custom_peppol_id", "custom_einvoice_address", *ADDRESS_MAP]
+		cols = ["name", "tax_id", "custom_einvoice_trn", "custom_peppol_id", "custom_einvoice_address", "custom_einvoice_contact", *ADDRESS_MAP]
 		for d in frappe.get_all(doctype, fields=cols + extra):
 			values = {}
 			if not d.custom_einvoice_trn and d.tax_id:
@@ -311,8 +387,16 @@ def backfill_party_fields():
 					if not d.get(src) and addr.get(dst):
 						values[src] = addr[dst]
 
-			email = d.get("email") or d.get("email_id")
-			phone = d.get("phone_no") or d.get("mobile_no")
+			contact_name = d.custom_einvoice_contact or d.get("customer_primary_contact") or d.get("supplier_primary_contact")
+			c_email = c_phone = None
+			if contact_name and frappe.db.exists("Contact", contact_name):
+				if not d.custom_einvoice_contact:
+					values["custom_einvoice_contact"] = contact_name
+				c_email = frappe.db.get_value("Contact Email", {"parent": contact_name, "is_primary": 1}, "email_id") or frappe.db.get_value("Contact Email", {"parent": contact_name}, "email_id")
+				c_phone = frappe.db.get_value("Contact Phone", {"parent": contact_name, "is_primary_mobile_no": 1}, "phone") or frappe.db.get_value("Contact Phone", {"parent": contact_name}, "phone")
+
+			email = d.get("email") or d.get("email_id") or c_email
+			phone = d.get("phone_no") or d.get("mobile_no") or c_phone
 			if not d.custom_einv_email and not values.get("custom_einv_email") and email:
 				values["custom_einv_email"] = email
 			if not d.custom_einv_phone and not values.get("custom_einv_phone") and phone:

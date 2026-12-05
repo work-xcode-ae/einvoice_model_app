@@ -107,7 +107,7 @@ doc_events = {
     **{
         dt: {
             "validate": "einvoice_model_app.core.party_fields.validate_party",
-            "on_update": "einvoice_model_app.core.party_fields.sync_party_address",
+            "on_update": "einvoice_model_app.core.party_fields.sync_party_links",
         }
         for dt in ("Company", "Customer", "Supplier")
     },
